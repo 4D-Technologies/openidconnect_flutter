@@ -42,6 +42,10 @@ class OpenIdConnectClient {
   String? _inFlightRefreshToken;
   OpenIdIdentity? _rotatedTokensForRevocation;
   String? _rotatedFromRefreshToken;
+
+  /// Refresh tokens used since the identity was last saved. Storage may still
+  /// hold one of them when saving failed.
+  final _unsavedRotations = <String>{};
   Future<void> _identityWriteQueue = Future<void>.value();
   bool _isInitializationComplete = false;
 
@@ -551,7 +555,7 @@ class OpenIdConnectClient {
       if (shouldClearLocal && _sessionGeneration == generation) {
         // After dispose() a newer client may have stored its own identity.
         didClearLocal = await _clearIdentityIgnoringErrors(
-          keepReplacedIdentity: _disposed,
+          keepReplacedIdentity: true,
         );
         if (didClearLocal) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -743,6 +747,7 @@ class OpenIdConnectClient {
 
       final rotated = OpenIdIdentity.fromAuthorizationResponse(response);
       _rotatedFromRefreshToken = refreshToken;
+      _unsavedRotations.add(refreshToken);
       _rotatedTokensForRevocation = rotated;
       if (_sessionGeneration != generation) {
         return false;
@@ -909,8 +914,8 @@ class OpenIdConnectClient {
 
   /// Clears the identity from memory and storage.
   ///
-  /// With [keepReplacedIdentity], storage is left alone when it holds tokens
-  /// this client never had, because another client replaced the identity.
+  /// With [keepReplacedIdentity], a disposed client leaves storage alone when it
+  /// holds an identity that is not its own, because a newer client stored it.
   Future<bool> _clearCurrentIdentity({
     bool keepReplacedIdentity = false,
   }) async {
@@ -924,14 +929,11 @@ class OpenIdConnectClient {
     }
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation || _identity != null) return;
-      if (keepReplacedIdentity && cleared != null) {
+      if (keepReplacedIdentity && _disposed && cleared != null) {
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
-        // Our own tokens from before the last refresh are still stored when
-        // saving the refreshed ones failed.
         if (stored != null &&
             !_sameSessionTokens(cleared, stored) &&
-            (stored.refreshToken == null ||
-                stored.refreshToken != _rotatedFromRefreshToken)) {
+            !_unsavedRotations.contains(stored.refreshToken)) {
           return;
         }
       }
@@ -984,6 +986,7 @@ class OpenIdConnectClient {
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation) return;
       await identity.save(tenantId: tenantId);
+      _unsavedRotations.clear();
     });
   }
 
