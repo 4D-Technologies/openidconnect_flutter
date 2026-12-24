@@ -1111,6 +1111,30 @@ void main() {
         expect(second.identity, isNull);
       });
 
+      test('logout ends its login when a refresh already running is rejected',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          tokenReceived.complete();
+          await releaseToken.future;
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        releaseRevoke.complete();
+        final refresh = first.refresh();
+        await tokenReceived.future;
+        final logout = first.logout();
+        releaseToken.complete();
+        await Future.wait([refresh, logout]);
+
+        expect(await OpenIdIdentity.load(), isNull);
+        expect(second.identity, isNull);
+      });
+
       test('clearIdentity stops another client storing the session again',
           () async {
         final (client: first, events: _) = await createClient();

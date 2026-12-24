@@ -473,6 +473,10 @@ class OpenIdConnectClient {
   /// skip for that token.
   Future<LogoutResult> logout({OpenIdIdentity? identity}) async {
     final sessionId = _sessionId;
+    // Ownership is checked now as well as after the wait: a refresh that is
+    // already running can be rejected and drop the identity before then.
+    final atCall = identity ?? _identity;
+    final ownedAtCall = atCall != null && _shouldClearIdentity(atCall);
     final snapshot = await _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
@@ -483,7 +487,7 @@ class OpenIdConnectClient {
       return result;
     }
 
-    final shouldClearLocal = _shouldClearIdentity(snapshot);
+    final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
     if (shouldClearLocal) {
       _cancelAutoRenewTimer();
     }
@@ -525,6 +529,10 @@ class OpenIdConnectClient {
     bool useBasicAuth = true,
   }) async {
     final sessionId = _sessionId;
+    // Ownership is checked now as well as after the wait: a refresh that is
+    // already running can be rejected and drop the identity before then.
+    final atCall = identity ?? _identity;
+    final ownedAtCall = atCall != null && _shouldClearIdentity(atCall);
     final snapshot = await _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
@@ -535,7 +543,7 @@ class OpenIdConnectClient {
       return result;
     }
 
-    final shouldClearLocal = _shouldClearIdentity(snapshot);
+    final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
     if (shouldClearLocal) {
       _cancelAutoRenewTimer();
     }
@@ -638,7 +646,8 @@ class OpenIdConnectClient {
           snapshot,
         );
         didClearLocal = cleared;
-        if (didClearLocal) {
+        // Not when a newer login has already taken the old one's place.
+        if (didClearLocal && _identity == null) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
         }
         await _revokeTokenRefreshedElsewhere(refreshedElsewhere);
