@@ -1,5 +1,13 @@
 # Change Log
 
+## [3.2.2] - December 24th, 2026
+
+- Fixes [#103](https://github.com/4D-Technologies/openidconnect_flutter/issues/103): `OpenIdConnectClient.create()` no longer signs the user out when the stored access token has expired and the refresh fails for a transient reason. The identity and refresh token are kept, `AuthEventTypes.Error` is raised instead of `NotLoggedIn`, and with `autoRefresh` the usual retries are scheduled. A retry that succeeds raises `AuthEventTypes.Refresh`.
+- After such a startup `identity` is not null while `hasTokenExpired` is `true`. Check `hasTokenExpired`, `isLoggedIn()` or `verifyToken()` before treating the session as usable.
+- A refresh token rejected at startup still clears the identity and raises only `AuthEventTypes.NotLoggedIn`.
+- A `400` or `401` response to the discovery request is no longer mistaken for a rejected refresh token, at startup or in `refresh()`.
+- Document what `create()` does when the discovery document cannot be loaded.
+
 ## [3.2.1] - November 14th, 2026
 
 - Fixes [#98](https://github.com/4D-Technologies/openidconnect_flutter/issues/98): `OpenIdConnectClient.refresh()` no longer signs the user out when the access token has expired and the refresh request fails for a transient reason (connection refused, timeout, 5xx / proxy error, 429, non-JSON or malformed token response). The identity and refresh token are kept and `AuthEventTypes.Error` is raised.

@@ -37,6 +37,7 @@ class OpenIdConnectClient {
   bool _refreshing = false;
   bool _disposed = false;
   int _refreshRetryAttempt = 0;
+  Exception? _transientStartupFailure;
   String? _inFlightRefreshToken;
   OpenIdIdentity? _rotatedTokensForRevocation;
   String? _rotatedFromRefreshToken;
@@ -60,6 +61,30 @@ class OpenIdConnectClient {
 
   /// Creates and initializes an [OpenIdConnectClient], including any pending
   /// web startup authentication state and previously persisted identity.
+  ///
+  /// The outcome is reported through [currentEvent]:
+  ///
+  /// - [AuthEventTypes.Success]: a stored identity was loaded and its access
+  ///   token is usable.
+  /// - [AuthEventTypes.NotLoggedIn]: there is no usable session. A stored
+  ///   identity whose access token has expired is cleared when the authorization
+  ///   server rejects its refresh token, or when it has no refresh token.
+  /// - [AuthEventTypes.Error]: the access token has expired and refreshing it
+  ///   failed for a temporary reason (see [refresh]). The stored identity is
+  ///   kept, [hasTokenExpired] stays `true`, and with [autoRefresh] the refresh
+  ///   is retried in the background. A retry that succeeds raises
+  ///   [AuthEventTypes.Refresh] on [changes].
+  ///
+  /// With [autoRefresh] disabled nothing is refreshed once the access token has
+  /// expired: the identity is kept and [AuthEventTypes.NotLoggedIn] is raised.
+  ///
+  /// When [redirectUrl] is set, the discovery document is fetched before the
+  /// stored identity is loaded. If it cannot be loaded, this method throws and
+  /// the stored identity is left untouched, so calling [create] again later can
+  /// still restore the session. Without a [redirectUrl] the document is fetched
+  /// only when a refresh needs it. A request that fails then counts as a
+  /// temporary refresh failure, but a response that is not a valid discovery
+  /// document still makes this method throw an [ArgumentError].
   static Future<OpenIdConnectClient> create({
     required String discoveryDocumentUrl,
     required String clientId,
@@ -114,19 +139,7 @@ class OpenIdConnectClient {
 
     if (_identity != null) {
       if (autoRefresh && !await _setupAutoRenew(startup: true)) {
-        // The refresh failed. An expired identity is discarded so the app
-        // starts cleanly logged out; a still-valid one is kept (a retry is
-        // already scheduled if the failure was transient).
-        if (_identity == null || hasTokenExpired) {
-          await _clearIdentityIgnoringErrors();
-        }
-        _raiseEvent(
-          AuthEvent(
-            _identity == null
-                ? AuthEventTypes.NotLoggedIn
-                : AuthEventTypes.Success,
-          ),
-        );
+        await _finishStartupAfterFailedRefresh();
         return;
       } else if (hasTokenExpired) {
         _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -139,13 +152,11 @@ class OpenIdConnectClient {
               startup: true,
             ).timeout(Duration(seconds: 15));
 
-            _raiseEvent(
-              AuthEvent(
-                isRefreshed || (_identity != null && !hasTokenExpired)
-                    ? AuthEventTypes.Success
-                    : AuthEventTypes.NotLoggedIn,
-              ),
-            );
+            if (isRefreshed) {
+              _raiseEvent(AuthEvent(AuthEventTypes.Success));
+            } else {
+              await _finishStartupAfterFailedRefresh();
+            }
             return;
           } on TimeoutException {
             _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -158,6 +169,28 @@ class OpenIdConnectClient {
     } else {
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
     }
+  }
+
+  /// Settles the identity and raises the single startup event after a refresh
+  /// that failed.
+  ///
+  /// A still-valid identity is kept. An expired one is kept when the failure was
+  /// transient (a retry is already scheduled if [autoRefresh] is enabled), and
+  /// discarded otherwise so the app starts cleanly logged out.
+  Future<void> _finishStartupAfterFailedRefresh() async {
+    if (_identity != null && !hasTokenExpired) {
+      _raiseEvent(AuthEvent(AuthEventTypes.Success));
+      return;
+    }
+
+    final failure = _transientStartupFailure;
+    if (_identity != null && failure != null) {
+      _raiseEvent(AuthEvent(AuthEventTypes.Error, message: failure.toString()));
+      return;
+    }
+
+    await _clearIdentityIgnoringErrors();
+    _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
   }
 
   void _cancelAutoRenewTimer() {
@@ -177,7 +210,7 @@ class OpenIdConnectClient {
   /// This is a broadcast stream, so multiple listeners can subscribe at the
   /// same time. Events are not buffered: listeners only receive events emitted
   /// after they subscribe. Read [currentEvent] for the latest event, including
-  /// the startup `NotLoggedIn` or `Success` raised during [create].
+  /// the startup `Success`, `NotLoggedIn` or `Error` raised during [create].
   Stream<AuthEvent> get changes => _eventStreamController.stream;
 
   /// The currently loaded identity, if any.
@@ -667,6 +700,7 @@ class OpenIdConnectClient {
     }
 
     final generation = _sessionGeneration;
+    var refreshTokenSent = false;
     try {
       _refreshing = true;
       _cancelAutoRenewTimer();
@@ -683,6 +717,7 @@ class OpenIdConnectClient {
         return false;
       }
 
+      refreshTokenSent = true;
       final response = await OpenIdConnect.refreshToken(
         request: RefreshRequest(
           clientId: clientId,
@@ -729,22 +764,25 @@ class OpenIdConnectClient {
         return false;
       }
 
-      final rejected = _isRefreshTokenRejection(e);
+      // A 401 or 400 for the discovery document says nothing about the refresh
+      // token.
+      final rejected = refreshTokenSent && _isRefreshTokenRejection(e);
       final expired = identity == null || hasTokenExpired;
 
       if (startup) {
-        // Startup raises its own single NotLoggedIn event. An expired identity
-        // is discarded whatever the failure was; a still-valid one is kept and,
-        // for transient failures, retried.
+        // Startup raises its own single event, see
+        // _finishStartupAfterFailedRefresh. The same rule as below applies: an
+        // expired identity is discarded only when the server rejected it.
         logOpenIdConnectWarning(
           'Token refresh failed during startup',
           e,
           stackTrace,
         );
-        if (expired) {
-          await _clearIdentityIgnoringErrors();
-        } else if (!rejected) {
+        if (!rejected) {
+          _transientStartupFailure = e;
           _scheduleRefreshRetry();
+        } else if (expired) {
+          await _clearIdentityIgnoringErrors();
         }
         return false;
       }
