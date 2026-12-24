@@ -1047,6 +1047,70 @@ void main() {
         expect(revoked, ['refresh-token', 'recovered-refresh-token']);
       });
 
+      for (var gap = 0; gap <= 60; gap += 6) {
+        test('a login made while the same client finishes logging out is kept '
+            '(gap $gap ms)', () async {
+          final (:client, events: _) = await createClient();
+          releaseRevoke.complete();
+          storageDelay = const Duration(milliseconds: 5);
+          final logout = client.logout();
+          await revokeReceived.future;
+          await Future<void>.delayed(Duration(milliseconds: gap));
+          await client.loginWithPassword(userName: 'a', password: 'b');
+          await logout;
+          storageDelay = Duration.zero;
+
+          expect(client.identity!.accessToken, 'recovered-access-token');
+          expect(
+            (await OpenIdIdentity.load())?.accessToken,
+            'recovered-access-token',
+          );
+        });
+      }
+
+      test('a login made while the other client\'s token is revoked is kept',
+          () async {
+        final secondRevoke = Completer<void>();
+        final releaseSecond = Completer<void>();
+        var revocations = 0;
+        revokeHandler = (request) async {
+          if (++revocations == 2) {
+            secondRevoke.complete();
+            await releaseSecond.future;
+          }
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        final logout = first.logout();
+        await secondRevoke.future;
+        await first.loginWithPassword(userName: 'a', password: 'b');
+        releaseSecond.complete();
+        await logout;
+
+        expect(first.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('logout still ends its login when its refresh is rejected meanwhile',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        tokenHandler = (request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final logout = first.logout();
+        await revokeReceived.future;
+        expect(await first.refresh(), isFalse);
+        releaseRevoke.complete();
+        await logout;
+
+        expect(await OpenIdIdentity.load(), isNull);
+        expect(second.identity, isNull);
+      });
+
       test('clearIdentity stops another client storing the session again',
           () async {
         final (client: first, events: _) = await createClient();

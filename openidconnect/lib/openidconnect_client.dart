@@ -1,19 +1,5 @@
 part of 'openidconnect.dart';
 
-/// What [OpenIdConnectClient] may remove from shared storage when it clears its
-/// identity.
-enum _ClearScope {
-  /// Whatever is stored.
-  everything,
-
-  /// The same login, whichever client refreshed it last. Used by logout.
-  ownLogin,
-
-  /// Only the tokens this client holds. Used when they are rejected or unusable,
-  /// which says nothing about tokens another client stored.
-  ownTokens,
-}
-
 /// High-level client wrapper that manages discovery, persisted identity,
 /// refresh handling, and auth lifecycle events.
 class OpenIdConnectClient {
@@ -233,7 +219,7 @@ class OpenIdConnectClient {
     // Null when the identity has already been dealt with; whatever is stored
     // now is not ours to clear.
     if (_identity != null) {
-      await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
+      await _clearIdentityIgnoringErrors(onlyOwnTokens: true);
     }
     _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
   }
@@ -486,7 +472,7 @@ class OpenIdConnectClient {
   /// cleanup. RFC 7009 `unsupported_token_type` is treated as a successful
   /// skip for that token.
   Future<LogoutResult> logout({OpenIdIdentity? identity}) async {
-    final generation = _sessionGeneration;
+    final sessionId = _sessionId;
     final snapshot = await _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
@@ -503,7 +489,8 @@ class OpenIdConnectClient {
     }
 
     return _completeLogout(
-      generation: generation,
+      sessionId: sessionId,
+      snapshot: snapshot,
       shouldClearLocal: shouldClearLocal,
       remoteLogout: () async {
         await _verifyDiscoveryDocument();
@@ -537,7 +524,7 @@ class OpenIdConnectClient {
     String? postLogoutRedirectUri,
     bool useBasicAuth = true,
   }) async {
-    final generation = _sessionGeneration;
+    final sessionId = _sessionId;
     final snapshot = await _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
@@ -554,7 +541,8 @@ class OpenIdConnectClient {
     }
 
     return _completeLogout(
-      generation: generation,
+      sessionId: sessionId,
+      snapshot: snapshot,
       shouldClearLocal: shouldClearLocal,
       remoteLogout: () async {
         await _verifyDiscoveryDocument();
@@ -615,7 +603,8 @@ class OpenIdConnectClient {
   }
 
   Future<LogoutResult> _completeLogout({
-    required int generation,
+    required String? sessionId,
+    required OpenIdIdentity snapshot,
     required bool shouldClearLocal,
     required Future<String?> Function() remoteLogout,
   }) async {
@@ -643,14 +632,16 @@ class OpenIdConnectClient {
         ),
       );
     } finally {
-      if (shouldClearLocal && _sessionGeneration == generation) {
-        await _revokeTokenRefreshedElsewhere();
-        didClearLocal = await _clearIdentityIgnoringErrors(
-          scope: _ClearScope.ownLogin,
+      if (shouldClearLocal) {
+        final (:cleared, :refreshedElsewhere) = await _endLogin(
+          sessionId,
+          snapshot,
         );
+        didClearLocal = cleared;
         if (didClearLocal) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
         }
+        await _revokeTokenRefreshedElsewhere(refreshedElsewhere);
       }
     }
 
@@ -915,7 +906,7 @@ class OpenIdConnectClient {
           _transientStartupFailure = e;
           _scheduleRefreshRetry();
         } else if (expired) {
-          await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
+          await _clearIdentityIgnoringErrors(onlyOwnTokens: true);
         }
         return false;
       }
@@ -947,7 +938,7 @@ class OpenIdConnectClient {
         e,
         stackTrace,
       );
-      await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
+      await _clearIdentityIgnoringErrors(onlyOwnTokens: true);
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn, message: e.toString()));
       return false;
     } finally {
@@ -1017,21 +1008,70 @@ class OpenIdConnectClient {
     await _clearCurrentIdentity();
   }
 
-  /// When another client refreshed this login, its refresh token is not the one
-  /// that was just revoked, so revoke it as well. Best effort.
-  Future<void> _revokeTokenRefreshedElsewhere() async {
-    final current = _identity;
-    final sessionId = _sessionId;
-    if (current == null) return;
+  /// Removes a logged out login from this client, from shared storage and from
+  /// other clients. It goes by the login, not by what this client holds now, so
+  /// a newer login is left alone however long the logout took.
+  ///
+  /// [revoked] holds the tokens the logout revoked. If storage held a different
+  /// refresh token for the same login, it is returned as `refreshedElsewhere`.
+  Future<({bool cleared, String? refreshedElsewhere})> _endLogin(
+    String? sessionId,
+    OpenIdIdentity revoked,
+  ) async {
+    var cleared = false;
+    String? refreshedElsewhere;
     try {
-      final stored = await _enqueueIdentityWrite(() async {
-        final stored = await OpenIdIdentity.load(tenantId: tenantId);
-        final storedSessionId = await OpenIdIdentity._loadSessionId(tenantId);
-        return storedSessionId == sessionId ? stored : null;
+      await _enqueueIdentityWrite(() async {
+        if (_sessionId == sessionId && _identity != null) {
+          _sessionGeneration++;
+          _cancelAutoRenewTimer();
+          _identity = null;
+          cleared = true;
+        }
+        _dropFromOtherClients(sessionId);
+
+        OpenIdIdentity? stored;
+        try {
+          stored = await OpenIdIdentity.load(tenantId: tenantId);
+          if (stored != null) {
+            final storedId = await OpenIdIdentity._loadSessionId(tenantId);
+            final ownLogin = storedId == null
+                ? _sameSessionTokens(revoked, stored)
+                : storedId == sessionId;
+            if (!ownLogin) return;
+          }
+        } on Exception catch (e, stackTrace) {
+          // Unable to tell whose it is: a logout must not leave it behind.
+          logOpenIdConnectWarning(
+            'Could not read the stored identity during logout',
+            e,
+            stackTrace,
+          );
+        }
+        if (stored != null) {
+          cleared = true;
+          if (stored.refreshToken != revoked.refreshToken) {
+            refreshedElsewhere = stored.refreshToken;
+          }
+        }
+        await OpenIdIdentity.clear(tenantId: tenantId);
       });
-      final token = stored?.refreshToken;
-      if (token == null || token == current.refreshToken) return;
-      await _verifyDiscoveryDocument();
+    } on Exception catch (e, stackTrace) {
+      logOpenIdConnectWarning(
+        'Best-effort identity cleanup failed; discarding in-memory identity',
+        e,
+        stackTrace,
+      );
+    }
+    return (cleared: cleared, refreshedElsewhere: refreshedElsewhere);
+  }
+
+  /// When another client refreshed a logged out login, its refresh token is not
+  /// the one that was just revoked, so revoke it as well. Best effort.
+  Future<void> _revokeTokenRefreshedElsewhere(String? token) async {
+    // Without a configuration the logout could not reach the provider anyway.
+    if (token == null || configuration == null) return;
+    try {
       await OpenIdConnect.revokeToken(
         request: RevokeTokenRequest(
           clientId: clientId,
@@ -1050,12 +1090,12 @@ class OpenIdConnectClient {
     }
   }
 
-  /// Clears the identity from memory and, within [scope], from storage. Unless
-  /// only its own tokens are being cleared, other clients holding this login
-  /// drop it too.
-  Future<bool> _clearCurrentIdentity({
-    _ClearScope scope = _ClearScope.everything,
-  }) async {
+  /// Clears the identity from memory and storage.
+  ///
+  /// [onlyOwnTokens] is for tokens that were rejected or are unusable, which
+  /// says nothing about tokens another client stored: those are left alone, and
+  /// so are other clients. Otherwise other clients holding this login drop it.
+  Future<bool> _clearCurrentIdentity({bool onlyOwnTokens = false}) async {
     final cleared = _identity;
     final sessionId = _sessionId;
     final generation = _identity == null
@@ -1067,23 +1107,13 @@ class OpenIdConnectClient {
     }
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation || _identity != null) return;
-      if (scope != _ClearScope.everything) {
+      if (onlyOwnTokens) {
         if (cleared == null) return;
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
-        if (stored != null) {
-          final storedSessionId = await OpenIdIdentity._loadSessionId(tenantId);
-          final ownLogin = storedSessionId == null
-              ? _sameSessionTokens(cleared, stored)
-              : storedSessionId == sessionId;
-          if (!ownLogin) return;
-          if (scope == _ClearScope.ownTokens &&
-              !_sameSessionTokens(cleared, stored)) {
-            return;
-          }
-        }
+        if (stored != null && !_sameSessionTokens(cleared, stored)) return;
       }
       await OpenIdIdentity.clear(tenantId: tenantId);
-      if (scope != _ClearScope.ownTokens && cleared != null) {
+      if (!onlyOwnTokens && cleared != null) {
         _dropFromOtherClients(sessionId);
       }
     });
@@ -1121,10 +1151,10 @@ class OpenIdConnectClient {
   }
 
   Future<bool> _clearIdentityIgnoringErrors({
-    _ClearScope scope = _ClearScope.everything,
+    bool onlyOwnTokens = false,
   }) async {
     try {
-      return await _clearCurrentIdentity(scope: scope);
+      return await _clearCurrentIdentity(onlyOwnTokens: onlyOwnTokens);
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning(
         'Best-effort identity cleanup failed; discarding in-memory identity',
