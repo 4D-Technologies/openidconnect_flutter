@@ -22,11 +22,13 @@ void main() {
   final storage = <String, String>{};
   String? writeFailureKey;
   String? deleteFailureKey;
+  var storageDelay = Duration.zero;
 
   setUp(() {
     storage.clear();
     writeFailureKey = null;
     deleteFailureKey = null;
+    storageDelay = Duration.zero;
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_secureStorageChannel, (call) async {
@@ -34,6 +36,9 @@ void main() {
             (call.arguments as Map?) ?? const {},
           );
           final key = arguments['key'] as String?;
+          if (storageDelay > Duration.zero) {
+            await Future<void>.delayed(storageDelay);
+          }
 
           switch (call.method) {
             case 'initialize':
@@ -756,11 +761,74 @@ void main() {
                 : LogoutStatus.remoteFailure,
           );
           expect(client.identity, isNull);
+          expect(client.currentEvent!.type, AuthEventTypes.NotLoggedIn);
           final stored = await OpenIdIdentity.load();
           expect(stored?.accessToken, kept ? 'newer-access-token' : isNull);
         });
       }
     }
+
+    group('a logout in flight when the client is disposed clears its own', () {
+      late Completer<void> revokeReceived;
+      late Completer<void> releaseRevoke;
+
+      setUp(() {
+        discoveryBody = jsonEncode({
+          ..._discoveryDocument(baseUri.toString()),
+          'revocation_endpoint': '$baseUri/revoke',
+        });
+        revokeReceived = Completer<void>();
+        releaseRevoke = Completer<void>();
+        revokeHandler = (request) async {
+          revokeReceived.complete();
+          await releaseRevoke.future;
+        };
+      });
+
+      for (final gap in [0, 5, 10, 20, 40, 80]) {
+        test('identity while a refresh is being saved (gap $gap ms)', () async {
+          final tokenReceived = Completer<void>();
+          final releaseToken = Completer<void>();
+          tokenHandler = (request) async {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request);
+          };
+          final (:client, events: _) = await createClient();
+          final logout = client.logout();
+          await revokeReceived.future;
+          final refresh = client.refresh();
+          await tokenReceived.future;
+          client.dispose();
+
+          storageDelay = const Duration(milliseconds: 5);
+          releaseToken.complete();
+          await Future<void>.delayed(Duration(milliseconds: gap));
+          releaseRevoke.complete();
+          await Future.wait([logout, refresh]);
+
+          expect(await OpenIdIdentity.load(), isNull);
+        });
+      }
+
+      test('old tokens when saving the refreshed ones had failed', () async {
+        tokenHandler = _writeRecoveredTokens;
+        final (:client, events: _) = await createClient();
+        writeFailureKey = 'ACCESS_TOKEN';
+        await client.refresh();
+        writeFailureKey = null;
+        expect(client.identity!.accessToken, 'recovered-access-token');
+        expect((await OpenIdIdentity.load())!.accessToken, 'access-token');
+
+        final logout = client.logout();
+        await revokeReceived.future;
+        client.dispose();
+        releaseRevoke.complete();
+        await logout;
+
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+    });
 
     group('a refresh in flight when the client is disposed', () {
       late Completer<void> release;

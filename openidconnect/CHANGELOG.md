@@ -2,7 +2,7 @@
 
 ## [3.2.3] - December 24th, 2026
 
-- `logout()` and `logoutInteractive()` that are still running when their client is disposed no longer clear an identity that a newer client stored for another session.
+- `logout()` and `logoutInteractive()` that are still running when their client is disposed no longer clear a different identity (one with other tokens) that a newer client stored in the meantime.
 
 ## [3.2.2] - December 24th, 2026
 
