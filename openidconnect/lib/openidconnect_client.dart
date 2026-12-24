@@ -77,14 +77,15 @@ class OpenIdConnectClient {
   ///
   /// With [autoRefresh] disabled nothing is refreshed once the access token has
   /// expired: the identity is kept and [AuthEventTypes.NotLoggedIn] is raised.
+  /// The same happens when refreshing a token that is about to expire takes
+  /// longer than 15 seconds.
   ///
   /// When [redirectUrl] is set, the discovery document is fetched before the
   /// stored identity is loaded. If it cannot be loaded, this method throws and
   /// the stored identity is left untouched, so calling [create] again later can
   /// still restore the session. Without a [redirectUrl] the document is fetched
-  /// only when a refresh needs it. A request that fails then counts as a
-  /// temporary refresh failure, but a response that is not a valid discovery
-  /// document still makes this method throw an [ArgumentError].
+  /// only when a refresh needs it, and failing to load it counts as a temporary
+  /// refresh failure.
   static Future<OpenIdConnectClient> create({
     required String discoveryDocumentUrl,
     required String clientId,
@@ -698,6 +699,7 @@ class OpenIdConnectClient {
     while (_refreshing) {
       await Future<void>.delayed(Duration(milliseconds: 200));
     }
+    if (_disposed) return false;
 
     final generation = _sessionGeneration;
     var refreshTokenSent = false;
@@ -712,8 +714,14 @@ class OpenIdConnectClient {
       }
       _inFlightRefreshToken = refreshToken;
 
-      await _verifyDiscoveryDocument();
-      if (_sessionGeneration != generation) {
+      try {
+        await _verifyDiscoveryDocument();
+      } on ArgumentError catch (e) {
+        // Not a discovery document, e.g. a captive portal page. Handle it as a
+        // transient failure like any other unusable response.
+        throw FormatException(e.message.toString());
+      }
+      if (_disposed || _sessionGeneration != generation) {
         return false;
       }
 
@@ -736,6 +744,14 @@ class OpenIdConnectClient {
         return false;
       }
 
+      // After dispose() the rotated tokens must still be saved, because the old
+      // refresh token may be used up. Another client may have replaced the
+      // stored identity in the meantime; leave that one alone.
+      if (_disposed) {
+        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        if (stored?.refreshToken != refreshToken) return false;
+      }
+
       await _completeLogin(response);
 
       if (_sessionGeneration != generation || _identity == null) {
@@ -744,7 +760,7 @@ class OpenIdConnectClient {
 
       _refreshRetryAttempt = 0;
 
-      if (autoRefresh) {
+      if (autoRefresh && !_disposed) {
         var refreshTime = _identity!.expiresAt.difference(
           DateTime.now().toUtc(),
         );
@@ -757,10 +773,10 @@ class OpenIdConnectClient {
 
       return true;
     } on Exception catch (e, stackTrace) {
-      // A logout or new login happened while this refresh was in flight; the
-      // failure belongs to a session that no longer exists, so leave the
-      // current one alone.
-      if (_sessionGeneration != generation) {
+      // A logout, new login or dispose() happened while this refresh was in
+      // flight; the failure belongs to a session that no longer exists, so
+      // leave the current one (possibly another client's) alone.
+      if (_disposed || _sessionGeneration != generation) {
         return false;
       }
 
@@ -914,6 +930,7 @@ class OpenIdConnectClient {
 
   void _raiseEvent(AuthEvent evt) {
     currentEvent = evt;
+    if (_disposed) return;
     _eventStreamController.sink.add(evt);
   }
 

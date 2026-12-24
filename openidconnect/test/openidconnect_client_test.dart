@@ -389,6 +389,7 @@ void main() {
     late Uri baseUri;
     late int refreshAttempts;
     late int discoveryStatus;
+    String? discoveryBody;
     late FutureOr<void> Function(HttpRequest) tokenHandler;
 
     setUp(() async {
@@ -402,6 +403,7 @@ void main() {
       });
       refreshAttempts = 0;
       discoveryStatus = HttpStatus.ok;
+      discoveryBody = null;
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       baseUri = Uri.parse('http://${server.address.address}:${server.port}');
       server.listen((request) async {
@@ -409,7 +411,8 @@ void main() {
           request.response.statusCode = discoveryStatus;
           request.response.headers.contentType = ContentType.json;
           request.response.write(
-            jsonEncode(_discoveryDocument(baseUri.toString())),
+            discoveryBody ??
+                jsonEncode(_discoveryDocument(baseUri.toString())),
           );
           await request.response.close();
         } else if (request.uri.path == '/token') {
@@ -632,6 +635,85 @@ void main() {
       expect(events.map((e) => e.type), [AuthEventTypes.Error]);
     });
 
+    for (final (name, status, body) in [
+      ('answers 401', HttpStatus.unauthorized, null),
+      ('returns a captive portal page', HttpStatus.ok, '<html>Sign in</html>'),
+    ]) {
+      test('keeps the identity when the discovery request $name', () async {
+        discoveryStatus = status;
+        discoveryBody = body;
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 0);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+    }
+
+    group('a refresh in flight when the client is disposed', () {
+      late Completer<void> release;
+      late Completer<void> received;
+
+      // Starts a refresh, disposes the client once the server has the request,
+      // and then lets the server answer.
+      Future<bool> refreshAcrossDispose(
+        FutureOr<void> Function(HttpRequest) answer, {
+        Future<void> Function()? afterDispose,
+      }) async {
+        release = Completer<void>();
+        received = Completer<void>();
+        tokenHandler = (request) async {
+          received.complete();
+          await release.future;
+          await answer(request);
+        };
+        final (:client, events: _) = await createClient();
+        final pending = client.refresh();
+        await received.future;
+        client.dispose();
+        await afterDispose?.call();
+        release.complete();
+        return pending;
+      }
+
+      test('does not clear the stored identity when rejected', () async {
+        final refreshed = await refreshAcrossDispose((request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        });
+
+        expect(refreshed, isFalse);
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('saves the rotated tokens', () async {
+        await refreshAcrossDispose(_writeRecoveredTokens);
+
+        final stored = await OpenIdIdentity.load();
+        expect(stored!.refreshToken, 'recovered-refresh-token');
+      });
+
+      test('does not overwrite an identity stored since', () async {
+        await refreshAcrossDispose(
+          _writeRecoveredTokens,
+          afterDispose: () => OpenIdIdentity(
+            accessToken: 'newer-access-token',
+            expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+            idToken: _testIdToken,
+            tokenType: 'Bearer',
+            refreshToken: 'newer-refresh-token',
+          ).save(),
+        );
+
+        final stored = await OpenIdIdentity.load();
+        expect(stored!.refreshToken, 'newer-refresh-token');
+      });
+    });
+
     test('a refresh failure after logout does not touch the newer state', () async {
       final release = Completer<void>();
       tokenHandler = (request) async {
@@ -821,6 +903,20 @@ void main() {
         expect(client.currentEvent!.type, AuthEventTypes.Error);
         expect(client.identity, isNotNull);
         expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('retries after a captive portal page and then recovers', () async {
+        discoveryBody = '<html>Sign in</html>';
+        tokenHandler = _writeRecoveredTokens;
+        final (:client, :events) = await createClient(autoRefresh: true);
+        expect(client.currentEvent!.type, AuthEventTypes.Error);
+        expect(client.identity, isNotNull);
+
+        await until(() => events.isNotEmpty);
+        expect(events.first.type, AuthEventTypes.Error);
+        discoveryBody = null;
+        await until(() => events.last.type == AuthEventTypes.Refresh);
+        expect(client.identity!.accessToken, 'recovered-access-token');
       });
 
       test('stays logged in when the token is still valid and refresh fails transiently', () async {

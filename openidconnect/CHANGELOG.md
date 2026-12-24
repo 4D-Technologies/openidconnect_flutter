@@ -6,6 +6,8 @@
 - After such a startup `identity` is not null while `hasTokenExpired` is `true`. Check `hasTokenExpired`, `isLoggedIn()` or `verifyToken()` before treating the session as usable.
 - A refresh token rejected at startup still clears the identity and raises only `AuthEventTypes.NotLoggedIn`.
 - A `400` or `401` response to the discovery request is no longer mistaken for a rejected refresh token, at startup or in `refresh()`.
+- A discovery response that is not a discovery document (such as a captive portal page) during a refresh is treated as a transient failure instead of throwing an `ArgumentError` out of `create()`, `refresh()` or the automatic retry. `create()` with a `redirectUrl` still throws when the discovery document cannot be loaded.
+- A refresh that is still in flight when the client is disposed no longer clears or overwrites an identity stored by a newer client, schedules further refreshes, or throws `StateError`.
 - Document what `create()` does when the discovery document cannot be loaded.
 
 ## [3.2.1] - November 14th, 2026
