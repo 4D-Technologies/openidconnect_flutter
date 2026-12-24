@@ -449,7 +449,11 @@ void main() {
     });
 
     Future<({OpenIdConnectClient client, List<AuthEvent> events})>
-    createClient({bool autoRefresh = false}) async {
+    createClient({
+      bool autoRefresh = false,
+      String? tenantId,
+      bool webUseRefreshTokens = true,
+    }) async {
       final client = await OpenIdConnectClient.create(
         discoveryDocumentUrl: baseUri
             .resolve('/.well-known/openid-configuration')
@@ -457,6 +461,8 @@ void main() {
         clientId: 'client-id',
         encryptionKey: 'unused',
         autoRefresh: autoRefresh,
+        tenantId: tenantId,
+        webUseRefreshTokens: webUseRefreshTokens,
       );
       addTearDown(client.dispose);
       final events = <AuthEvent>[];
@@ -786,7 +792,7 @@ void main() {
         revokeReceived = Completer<void>();
         releaseRevoke = Completer<void>();
         revokeHandler = (request) async {
-          revokeReceived.complete();
+          if (!revokeReceived.isCompleted) revokeReceived.complete();
           await releaseRevoke.future;
         };
       });
@@ -878,7 +884,7 @@ void main() {
       final revokeReceived = Completer<void>();
       final releaseRevoke = Completer<void>();
       revokeHandler = (request) async {
-        revokeReceived.complete();
+        if (!revokeReceived.isCompleted) revokeReceived.complete();
         await releaseRevoke.future;
       };
       tokenHandler = _writeRecoveredTokens;
@@ -891,7 +897,8 @@ void main() {
       final refresh = client.refresh();
       await until(() => failingWriteGate == null);
       releaseRevoke.complete();
-      await until(() => client.identity == null);
+      // Let the logout get as far as waiting for storage.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
 
       client.dispose();
       await _saveIdentity(
@@ -903,6 +910,258 @@ void main() {
       await Future.wait([logout, refresh]);
 
       expect((await OpenIdIdentity.load())?.accessToken, 'newer-access-token');
+    });
+
+    group('clients sharing storage', () {
+      late Completer<void> revokeReceived;
+      late Completer<void> releaseRevoke;
+
+      setUp(() {
+        discoveryBody = jsonEncode({
+          ..._discoveryDocument(baseUri.toString()),
+          'revocation_endpoint': '$baseUri/revoke',
+        });
+        revokeReceived = Completer<void>();
+        releaseRevoke = Completer<void>();
+        revokeHandler = (request) async {
+          if (!revokeReceived.isCompleted) revokeReceived.complete();
+          await releaseRevoke.future;
+        };
+        tokenHandler = _writeRecoveredTokens;
+      });
+
+      for (final disposed in [true, false]) {
+        test('logout ends a session another client has refreshed, when the '
+            'first was ${disposed ? '' : 'not '}disposed', () async {
+          final (client: first, events: _) = await createClient();
+          final logout = first.logout();
+          await revokeReceived.future;
+          if (disposed) first.dispose();
+
+          final (client: second, :events) = await createClient();
+          expect(await second.refresh(), isTrue);
+          releaseRevoke.complete();
+          await logout;
+          await pumpEventQueue();
+
+          expect(await OpenIdIdentity.load(), isNull);
+          expect(second.identity, isNull);
+          expect(events.last.type, AuthEventTypes.NotLoggedIn);
+        });
+      }
+
+      test('a refresh in flight elsewhere does not store a logged out session',
+          () async {
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          tokenReceived.complete();
+          await releaseToken.future;
+          _writeRecoveredTokens(request);
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        final refresh = second.refresh();
+        await tokenReceived.future;
+        releaseRevoke.complete();
+        await first.logout();
+        releaseToken.complete();
+
+        expect(await refresh, isFalse);
+        expect(second.identity, isNull);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      test('logout leaves clients of another tenant alone', () async {
+        await _saveIdentity(
+          tenantId: 'other',
+          expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+        );
+        final (client: first, events: _) = await createClient();
+        final (client: other, events: _) = await createClient(tenantId: 'other');
+        releaseRevoke.complete();
+        await first.logout();
+
+        expect(other.identity, isNotNull);
+        expect(await OpenIdIdentity.load(tenantId: 'other'), isNotNull);
+      });
+
+      for (var gap = 0; gap <= 120; gap += 8) {
+        test('a new login saved while the old logout finishes is kept '
+            '(gap $gap ms)', () async {
+          final (client: first, events: _) = await createClient();
+          final (client: second, events: _) = await createClient();
+          final logout = first.logout();
+          await revokeReceived.future;
+          first.dispose();
+
+          storageDelay = const Duration(milliseconds: 5);
+          releaseRevoke.complete();
+          await Future<void>.delayed(Duration(milliseconds: gap));
+          final login = second.loginWithPassword(userName: 'a', password: 'b');
+          await Future.wait([logout, login]);
+          storageDelay = Duration.zero;
+
+          expect(second.identity!.accessToken, 'recovered-access-token');
+          final stored = await OpenIdIdentity.load();
+          expect(stored?.refreshToken, 'recovered-refresh-token');
+          expect(stored?.accessToken, 'recovered-access-token');
+        });
+      }
+
+      for (final rejected in [true, false]) {
+        test('a ${rejected ? 'rejected' : 'successful'} refresh of an older '
+            'login leaves a newer one stored', () async {
+          final (client: first, :events) = await createClient();
+          final (client: second, events: _) = await createClient();
+          tokenHandler = (request) =>
+              _writeRecoveredTokens(request, refreshToken: 'newer');
+          await second.loginWithPassword(userName: 'a', password: 'b');
+          if (rejected) {
+            tokenHandler = (request) {
+              request.response.statusCode = HttpStatus.badRequest;
+              request.response.write(jsonEncode({'error': 'invalid_grant'}));
+            };
+          }
+
+          expect(await first.refresh(), isFalse);
+          await pumpEventQueue();
+
+          expect(first.identity, isNull);
+          expect(events.map((e) => e.type), [AuthEventTypes.NotLoggedIn]);
+          expect((await OpenIdIdentity.load())!.refreshToken, 'newer');
+        });
+      }
+
+      test('logout also revokes a token another client refreshed', () async {
+        final revoked = <String>[];
+        revokeHandler = (request) async {
+          final body = await utf8.decoder.bind(request).join();
+          revoked.add(Uri.splitQueryString(body)['token']!);
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        await first.logout();
+
+        expect(revoked, ['refresh-token', 'recovered-refresh-token']);
+      });
+
+      for (var gap = 0; gap <= 60; gap += 6) {
+        test('a login made while the same client finishes logging out is kept '
+            '(gap $gap ms)', () async {
+          final (:client, events: _) = await createClient();
+          releaseRevoke.complete();
+          storageDelay = const Duration(milliseconds: 5);
+          final logout = client.logout();
+          await revokeReceived.future;
+          await Future<void>.delayed(Duration(milliseconds: gap));
+          await client.loginWithPassword(userName: 'a', password: 'b');
+          await logout;
+          storageDelay = Duration.zero;
+
+          expect(client.identity!.accessToken, 'recovered-access-token');
+          expect(
+            (await OpenIdIdentity.load())?.accessToken,
+            'recovered-access-token',
+          );
+        });
+      }
+
+      test('a login made while the other client\'s token is revoked is kept',
+          () async {
+        final secondRevoke = Completer<void>();
+        final releaseSecond = Completer<void>();
+        var revocations = 0;
+        revokeHandler = (request) async {
+          if (++revocations == 2) {
+            secondRevoke.complete();
+            await releaseSecond.future;
+          }
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        final logout = first.logout();
+        await secondRevoke.future;
+        await first.loginWithPassword(userName: 'a', password: 'b');
+        releaseSecond.complete();
+        await logout;
+
+        expect(first.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('logout still ends its login when its refresh is rejected meanwhile',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        tokenHandler = (request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final logout = first.logout();
+        await revokeReceived.future;
+        expect(await first.refresh(), isFalse);
+        releaseRevoke.complete();
+        await logout;
+
+        expect(await OpenIdIdentity.load(), isNull);
+        expect(second.identity, isNull);
+      });
+
+      test('logout ends its login when a refresh already running is rejected',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          tokenReceived.complete();
+          await releaseToken.future;
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        releaseRevoke.complete();
+        final refresh = first.refresh();
+        await tokenReceived.future;
+        final logout = first.logout();
+        releaseToken.complete();
+        await Future.wait([refresh, logout]);
+
+        expect(await OpenIdIdentity.load(), isNull);
+        expect(second.identity, isNull);
+      });
+
+      test('clearIdentity stops another client storing the session again',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await first.clearIdentity();
+
+        expect(second.identity, isNull);
+        expect(await second.refresh(), isFalse);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      test('logout clears a login picked up without web refresh tokens',
+          () async {
+        final (client: first, events: _) = await createClient(
+          webUseRefreshTokens: false,
+        );
+        // Stored by someone else, as the web implementation or another tab does.
+        await _saveIdentity(
+          refreshToken: 'elsewhere',
+          expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+        );
+        await first.refresh();
+        releaseRevoke.complete();
+        await first.logout();
+
+        expect(await OpenIdIdentity.load(), isNull);
+      });
     });
 
     group('a refresh in flight when the client is disposed', () {
@@ -1356,6 +1615,83 @@ void main() {
       });
     }
   });
+
+  group('offline startup with a redirect url', () {
+    for (final (name, expiresIn, event) in [
+      ('a valid token', const Duration(hours: 1), AuthEventTypes.Success),
+      ('an expired token', const Duration(minutes: -5), AuthEventTypes.Error),
+    ]) {
+      testWidgets('does not wait, with $name', (tester) async {
+        await _saveIdentity(expiresAt: DateTime.now().toUtc().add(expiresIn));
+        var requests = 0;
+        final (client, error) = await _createOffline(
+          tester,
+          MockClient((request) async {
+            requests++;
+            throw const SocketException('Network is unreachable');
+          }),
+        );
+
+        expect(error, isNull);
+        expect(client, isNotNull, reason: 'create() must not wait');
+        // An expired token adds the request made for its refresh.
+        expect(requests, expiresIn.isNegative ? 2 : 1);
+        expect(client!.currentEvent!.type, event);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+        client.dispose();
+      });
+    }
+
+    testWidgets('gives up on a discovery request that hangs', (tester) async {
+      await _saveIdentity(
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      );
+      final (client, error) = await _createOffline(
+        tester,
+        MockClient((request) => Completer<http.Response>().future),
+        limit: const Duration(seconds: 16),
+      );
+
+      expect(error, isNull);
+      expect(client!.currentEvent!.type, AuthEventTypes.Success);
+      client.dispose();
+    });
+  });
+}
+
+/// Runs [create] with a redirect url on fake time against [httpClient], giving
+/// it [limit] to complete.
+Future<(OpenIdConnectClient?, Object?)> _createOffline(
+  WidgetTester tester,
+  http.Client httpClient, {
+  Duration limit = Duration.zero,
+}) async {
+  OpenIdConnectClient? client;
+  Object? error;
+  unawaited(
+    http.runWithClient(() async {
+      try {
+        client = await OpenIdConnectClient.create(
+          discoveryDocumentUrl:
+              'https://idp.example/.well-known/openid-configuration',
+          clientId: 'client-id',
+          encryptionKey: 'unused',
+          redirectUrl: 'http://localhost:4000/callback',
+        );
+      } catch (e) {
+        error = e;
+      }
+    }, () => httpClient),
+  );
+  for (var i = 0; i < 100; i++) {
+    await tester.pump();
+  }
+  if (limit > Duration.zero) await tester.pump(limit);
+  for (var i = 0; i < 100; i++) {
+    await tester.pump();
+  }
+  return (client, error);
 }
 
 void _writeRecoveredTokens(

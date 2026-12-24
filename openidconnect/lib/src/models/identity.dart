@@ -9,6 +9,7 @@ class OpenIdIdentity extends AuthorizationResponse {
   static const String _TOKEN_TYPE_KEY = "TOKEN_TYPE";
   static const String _EXPIRES_ON_KEY = "EXPIRES_ON";
   static const String _STATE_KEY = "STATE";
+  static const String _SESSION_ID_KEY = "SESSION_ID";
 
   late Map<String, dynamic> claims;
   late String sub;
@@ -146,7 +147,25 @@ class OpenIdIdentity extends AuthorizationResponse {
             _storageKey(_STATE_KEY, tenantId),
             state!,
           );
+
+    // The stored session id described the identity that was just replaced.
+    // OpenIdConnectClient writes it again after saving.
+    await _OpenIdConnectSecureStorage.remove(
+      _storageKey(_SESSION_ID_KEY, tenantId),
+    );
   }
+
+  /// Identifies one login across token refreshes.
+  static Future<String?> _loadSessionId(String? tenantId) =>
+      _OpenIdConnectSecureStorage.getString(
+        _storageKey(_SESSION_ID_KEY, tenantId),
+      );
+
+  static Future<void> _saveSessionId(String sessionId, String? tenantId) =>
+      _OpenIdConnectSecureStorage.setString(
+        _storageKey(_SESSION_ID_KEY, tenantId),
+        sessionId,
+      );
 
   /// Removes any persisted identity from secure storage.
   static Future<void> clear({String? tenantId}) async {
@@ -165,6 +184,9 @@ class OpenIdIdentity extends AuthorizationResponse {
         _storageKey(_EXPIRES_ON_KEY, tenantId),
       ),
       _OpenIdConnectSecureStorage.remove(_storageKey(_STATE_KEY, tenantId)),
+      _OpenIdConnectSecureStorage.remove(
+        _storageKey(_SESSION_ID_KEY, tenantId),
+      ),
     ]);
   }
 
