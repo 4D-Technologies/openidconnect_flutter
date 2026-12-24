@@ -1,5 +1,9 @@
 # Change Log
 
+## [3.2.3] - December 24th, 2026
+
+- `logout()` and `logoutInteractive()` that are still running when their client is disposed no longer clear an identity that a newer client stored for another session.
+
 ## [3.2.2] - December 24th, 2026
 
 - Fixes [#103](https://github.com/4D-Technologies/openidconnect_flutter/issues/103): `OpenIdConnectClient.create()` no longer signs the user out when the stored access token has expired and the refresh fails for a transient reason. The identity and refresh token are kept, `AuthEventTypes.Error` is raised instead of `NotLoggedIn`, and with `autoRefresh` the usual retries are scheduled. A retry that succeeds raises `AuthEventTypes.Refresh`.

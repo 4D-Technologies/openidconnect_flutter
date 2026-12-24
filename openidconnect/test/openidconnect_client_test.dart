@@ -391,6 +391,7 @@ void main() {
     late int discoveryStatus;
     String? discoveryBody;
     late FutureOr<void> Function(HttpRequest) tokenHandler;
+    late FutureOr<void> Function(HttpRequest) revokeHandler;
 
     setUp(() async {
       // The test binding installs an HttpClient that answers 400 to everything.
@@ -418,6 +419,9 @@ void main() {
         } else if (request.uri.path == '/token') {
           refreshAttempts++;
           await tokenHandler(request);
+          await request.response.close();
+        } else if (request.uri.path == '/revoke') {
+          await revokeHandler(request);
           await request.response.close();
         } else {
           request.response.statusCode = HttpStatus.notFound;
@@ -708,6 +712,54 @@ void main() {
 
         expect(await OpenIdIdentity.load(), disposed ? isNotNull : isNull);
       });
+    }
+
+    for (final revokeStatus in [HttpStatus.ok, HttpStatus.internalServerError]) {
+      for (final (name, newerRefreshToken, kept) in [
+        ('keeps an identity stored since for another session', 'newer', true),
+        ('clears an identity stored since for the same session', 'refresh-token', false),
+        ('clears its own stored identity', null, false),
+      ]) {
+        test('a logout in flight when the client is disposed $name '
+            '(revocation answers $revokeStatus)', () async {
+          discoveryBody = jsonEncode({
+            ..._discoveryDocument(baseUri.toString()),
+            'revocation_endpoint': '$baseUri/revoke',
+          });
+          final received = Completer<void>();
+          final release = Completer<void>();
+          revokeHandler = (request) async {
+            received.complete();
+            await release.future;
+            request.response.statusCode = revokeStatus;
+          };
+          final (:client, events: _) = await createClient();
+          final logout = client.logout();
+          await received.future;
+          client.dispose();
+          if (newerRefreshToken != null) {
+            await OpenIdIdentity(
+              accessToken: 'newer-access-token',
+              expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+              idToken: _testIdToken,
+              tokenType: 'Bearer',
+              refreshToken: newerRefreshToken,
+            ).save();
+          }
+          release.complete();
+          final result = await logout;
+
+          expect(
+            result.status,
+            revokeStatus == HttpStatus.ok
+                ? LogoutStatus.success
+                : LogoutStatus.remoteFailure,
+          );
+          expect(client.identity, isNull);
+          final stored = await OpenIdIdentity.load();
+          expect(stored?.accessToken, kept ? 'newer-access-token' : isNull);
+        });
+      }
     }
 
     group('a refresh in flight when the client is disposed', () {

@@ -549,7 +549,13 @@ class OpenIdConnectClient {
       );
     } finally {
       if (shouldClearLocal && _sessionGeneration == generation) {
-        didClearLocal = await _clearIdentityIgnoringErrors();
+        if (_disposed && await _isStoredIdentityFromAnotherSession()) {
+          // A newer client stored its own identity; drop only our copy.
+          _sessionGeneration++;
+          _identity = null;
+        } else {
+          didClearLocal = await _clearIdentityIgnoringErrors();
+        }
         if (didClearLocal) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
         }
@@ -925,6 +931,16 @@ class OpenIdConnectClient {
   Future<void> _clearIdentityAfterFailedLogin() async {
     if (_disposed) return;
     await _clearIdentityIgnoringErrors();
+  }
+
+  /// Whether storage holds an identity of a different session than the one this
+  /// client has loaded, which happens when another client replaced it.
+  Future<bool> _isStoredIdentityFromAnotherSession() async {
+    final stored = await OpenIdIdentity.load(tenantId: tenantId);
+    final current = _identity;
+    return stored != null &&
+        current != null &&
+        !_sameSessionTokens(current, stored);
   }
 
   Future<bool> _clearIdentityIgnoringErrors() async {
