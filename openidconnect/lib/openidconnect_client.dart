@@ -274,7 +274,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Password login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -306,7 +306,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Device-code login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -371,7 +371,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Interactive login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -916,6 +916,14 @@ class OpenIdConnectClient {
       await OpenIdIdentity.clear(tenantId: tenantId);
     });
     return _sessionGeneration == generation && _identity == null;
+  }
+
+  /// Discards the identity after a failed login, unless the client was disposed
+  /// while the login was running: the stored identity may then belong to a newer
+  /// client.
+  Future<void> _clearIdentityAfterFailedLogin() async {
+    if (_disposed) return;
+    await _clearIdentityIgnoringErrors();
   }
 
   Future<bool> _clearIdentityIgnoringErrors() async {

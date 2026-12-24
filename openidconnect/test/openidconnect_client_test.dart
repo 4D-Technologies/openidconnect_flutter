@@ -654,6 +654,62 @@ void main() {
       });
     }
 
+    for (final (name, answer) in <(String, Future<void> Function(HttpRequest))>[
+      for (final status in [502, 503, 504])
+        ('answers $status', (request) async => request.response.statusCode = status),
+      (
+        'drops the connection after reading the request',
+        (request) async {
+          await request.drain<void>();
+          (await request.response.detachSocket(writeHeaders: false)).destroy();
+        },
+      ),
+    ]) {
+      test('sends the refresh token only once when the server $name', () async {
+        // Single-use refresh token: the server redeems it, then the response is
+        // lost, so sending it again would be answered with invalid_grant.
+        tokenHandler = (request) async {
+          if (refreshAttempts == 1) return answer(request);
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 1);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+    }
+
+    for (final disposed in [true, false]) {
+      test('a failed login ${disposed ? 'keeps' : 'clears'} the stored identity '
+          'when the client was ${disposed ? '' : 'not '}disposed', () async {
+        final received = Completer<void>();
+        final release = Completer<void>();
+        tokenHandler = (request) async {
+          received.complete();
+          await release.future;
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final (:client, events: _) = await createClient();
+        final login = expectLater(
+          client.loginWithPassword(userName: 'alice', password: 'wrong'),
+          throwsA(isA<AuthenticationException>()),
+        );
+        await received.future;
+        if (disposed) client.dispose();
+        release.complete();
+        await login;
+
+        expect(await OpenIdIdentity.load(), disposed ? isNotNull : isNull);
+      });
+    }
+
     group('a refresh in flight when the client is disposed', () {
       late Completer<void> release;
       late Completer<void> received;
@@ -1014,9 +1070,9 @@ void main() {
     }
   });
 
-  // The HTTP layer retries these failures itself for about a minute before
-  // giving up, so these tests run on fake time.
-  group('startup with an expired token when the HTTP retries run out', () {
+  // Runs on fake time, so a wait inside create() shows up as a failure and the
+  // real retry delay costs nothing.
+  group('startup with an expired token', () {
     for (final (name, fail) in <(String, http.Response Function())>[
       (
         'the token endpoint refuses the connection',
@@ -1032,6 +1088,7 @@ void main() {
           expiresAt: DateTime.now().toUtc().subtract(const Duration(minutes: 5)),
         );
         var available = false;
+        var tokenRequests = 0;
         final httpClient = MockClient((request) async {
           if (request.url.path != '/token') {
             return http.Response(
@@ -1039,6 +1096,7 @@ void main() {
               HttpStatus.ok,
             );
           }
+          tokenRequests++;
           if (!available) return fail();
           return http.Response(
             jsonEncode({
@@ -1065,11 +1123,12 @@ void main() {
             client!.changes.listen(events.add);
           }, () => httpClient),
         );
-        for (var i = 0; client == null && i < 180; i++) {
-          await tester.pump(const Duration(seconds: 1));
+        for (var i = 0; client == null && i < 100; i++) {
+          await tester.pump();
         }
 
-        expect(client, isNotNull, reason: 'create() must still complete');
+        expect(client, isNotNull, reason: 'create() must not wait');
+        expect(tokenRequests, 1, reason: 'the refresh token is sent once');
         expect(client!.currentEvent!.type, AuthEventTypes.Error);
         expect(client!.identity!.refreshToken, 'refresh-token');
         expect(client!.hasTokenExpired, isTrue);
@@ -1077,6 +1136,7 @@ void main() {
 
         available = true;
         await tester.pump(const Duration(seconds: 3));
+        expect(tokenRequests, 2);
         expect(events.map((e) => e.type), [AuthEventTypes.Refresh]);
         expect(client!.identity!.accessToken, 'recovered-access-token');
         expect(

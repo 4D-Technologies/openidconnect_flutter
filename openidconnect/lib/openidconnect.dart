@@ -484,6 +484,10 @@ class OpenIdConnect {
   }
 
   /// Exchanges a refresh token for a new access token and related metadata.
+  ///
+  /// The request is sent once and never retried here. The provider may have
+  /// redeemed a single-use refresh token even though the response was lost, and
+  /// sending that token again would be rejected.
   static Future<AuthorizationResponse> refreshToken({
     required RefreshRequest request,
   }) async {
@@ -492,6 +496,7 @@ class OpenIdConnect {
         Uri.parse(request.configuration.tokenEndpoint),
         body: request.toMap(),
       ),
+      maxAttempts: 1,
     );
 
     if (response == null) throw AuthenticationException(ERROR_INVALID_RESPONSE);

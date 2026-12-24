@@ -8,6 +8,8 @@
 - A `400` or `401` response to the discovery request is no longer mistaken for a rejected refresh token, at startup or in `refresh()`.
 - A discovery response that is not a discovery document (such as a captive portal page) during a refresh is treated as a transient failure instead of throwing an `ArgumentError` out of `create()`, `refresh()` or the automatic retry. `create()` with a `redirectUrl` still throws when the discovery document cannot be loaded.
 - A refresh that is still in flight when the client is disposed no longer clears or overwrites an identity stored by a newer client, schedules further refreshes, or throws `StateError`.
+- Fixes [#102](https://github.com/4D-Technologies/openidconnect_flutter/issues/102): `OpenIdConnect.refreshToken` sends the refresh request once instead of up to 8 times. A lost response or a 502/503/504 no longer makes the HTTP layer resend a refresh token that the provider may already have used, and `create()` and `refresh()` no longer wait about 50 seconds while the token endpoint is down. With `autoRefresh`, `OpenIdConnectClient` still tries again after 2, 4 and 8 seconds.
+- A login that fails after its client was disposed no longer clears an identity stored by a newer client.
 - Document what `create()` does when the discovery document cannot be loaded.
 
 ## [3.2.1] - November 14th, 2026
