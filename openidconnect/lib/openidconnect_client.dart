@@ -42,6 +42,10 @@ class OpenIdConnectClient {
   String? _inFlightRefreshToken;
   OpenIdIdentity? _rotatedTokensForRevocation;
   String? _rotatedFromRefreshToken;
+
+  /// Refresh tokens used since the identity was last saved. Storage may still
+  /// hold one of them when saving failed.
+  final _unsavedRotations = <String>{};
   Future<void> _identityWriteQueue = Future<void>.value();
   bool _isInitializationComplete = false;
 
@@ -549,7 +553,10 @@ class OpenIdConnectClient {
       );
     } finally {
       if (shouldClearLocal && _sessionGeneration == generation) {
-        didClearLocal = await _clearIdentityIgnoringErrors();
+        // After dispose() a newer client may have stored its own identity.
+        didClearLocal = await _clearIdentityIgnoringErrors(
+          keepReplacedIdentity: true,
+        );
         if (didClearLocal) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
         }
@@ -740,6 +747,7 @@ class OpenIdConnectClient {
 
       final rotated = OpenIdIdentity.fromAuthorizationResponse(response);
       _rotatedFromRefreshToken = refreshToken;
+      _unsavedRotations.add(refreshToken);
       _rotatedTokensForRevocation = rotated;
       if (_sessionGeneration != generation) {
         return false;
@@ -904,7 +912,14 @@ class OpenIdConnectClient {
     await _clearCurrentIdentity();
   }
 
-  Future<bool> _clearCurrentIdentity() async {
+  /// Clears the identity from memory and storage.
+  ///
+  /// With [keepReplacedIdentity], a disposed client leaves storage alone when it
+  /// holds an identity that is not its own, because a newer client stored it.
+  Future<bool> _clearCurrentIdentity({
+    bool keepReplacedIdentity = false,
+  }) async {
+    final cleared = _identity;
     final generation = _identity == null
         ? _sessionGeneration
         : ++_sessionGeneration;
@@ -914,6 +929,14 @@ class OpenIdConnectClient {
     }
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation || _identity != null) return;
+      if (keepReplacedIdentity && _disposed && cleared != null) {
+        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        if (stored != null &&
+            !_sameSessionTokens(cleared, stored) &&
+            !_unsavedRotations.contains(stored.refreshToken)) {
+          return;
+        }
+      }
       await OpenIdIdentity.clear(tenantId: tenantId);
     });
     return _sessionGeneration == generation && _identity == null;
@@ -927,9 +950,13 @@ class OpenIdConnectClient {
     await _clearIdentityIgnoringErrors();
   }
 
-  Future<bool> _clearIdentityIgnoringErrors() async {
+  Future<bool> _clearIdentityIgnoringErrors({
+    bool keepReplacedIdentity = false,
+  }) async {
     try {
-      return await _clearCurrentIdentity();
+      return await _clearCurrentIdentity(
+        keepReplacedIdentity: keepReplacedIdentity,
+      );
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning(
         'Best-effort identity cleanup failed; discarding in-memory identity',
@@ -959,6 +986,7 @@ class OpenIdConnectClient {
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation) return;
       await identity.save(tenantId: tenantId);
+      _unsavedRotations.clear();
     });
   }
 

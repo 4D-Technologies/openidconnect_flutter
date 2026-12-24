@@ -22,11 +22,16 @@ void main() {
   final storage = <String, String>{};
   String? writeFailureKey;
   String? deleteFailureKey;
+  var storageDelay = Duration.zero;
+  // Holds the next write until completed, and then fails it.
+  Completer<void>? failingWriteGate;
 
   setUp(() {
     storage.clear();
     writeFailureKey = null;
     deleteFailureKey = null;
+    storageDelay = Duration.zero;
+    failingWriteGate = null;
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_secureStorageChannel, (call) async {
@@ -34,12 +39,18 @@ void main() {
             (call.arguments as Map?) ?? const {},
           );
           final key = arguments['key'] as String?;
+          if (storageDelay > Duration.zero) {
+            await Future<void>.delayed(storageDelay);
+          }
 
           switch (call.method) {
             case 'initialize':
               return null;
             case 'write':
-              if (key == writeFailureKey) {
+              final gate = failingWriteGate;
+              failingWriteGate = null;
+              await gate?.future;
+              if (gate != null || key == writeFailureKey) {
                 throw PlatformException(
                   code: 'secure_storage_error',
                   message: 'write failed for $key',
@@ -391,6 +402,7 @@ void main() {
     late int discoveryStatus;
     String? discoveryBody;
     late FutureOr<void> Function(HttpRequest) tokenHandler;
+    late FutureOr<void> Function(HttpRequest) revokeHandler;
 
     setUp(() async {
       // The test binding installs an HttpClient that answers 400 to everything.
@@ -418,6 +430,9 @@ void main() {
         } else if (request.uri.path == '/token') {
           refreshAttempts++;
           await tokenHandler(request);
+          await request.response.close();
+        } else if (request.uri.path == '/revoke') {
+          await revokeHandler(request);
           await request.response.close();
         } else {
           request.response.statusCode = HttpStatus.notFound;
@@ -709,6 +724,186 @@ void main() {
         expect(await OpenIdIdentity.load(), disposed ? isNotNull : isNull);
       });
     }
+
+    for (final revokeStatus in [HttpStatus.ok, HttpStatus.internalServerError]) {
+      for (final (name, newerRefreshToken, kept) in [
+        ('keeps an identity stored since for another session', 'newer', true),
+        ('clears an identity stored since for the same session', 'refresh-token', false),
+        ('clears its own stored identity', null, false),
+      ]) {
+        test('a logout in flight when the client is disposed $name '
+            '(revocation answers $revokeStatus)', () async {
+          discoveryBody = jsonEncode({
+            ..._discoveryDocument(baseUri.toString()),
+            'revocation_endpoint': '$baseUri/revoke',
+          });
+          final received = Completer<void>();
+          final release = Completer<void>();
+          revokeHandler = (request) async {
+            received.complete();
+            await release.future;
+            request.response.statusCode = revokeStatus;
+          };
+          final (:client, events: _) = await createClient();
+          final logout = client.logout();
+          await received.future;
+          client.dispose();
+          if (newerRefreshToken != null) {
+            await OpenIdIdentity(
+              accessToken: 'newer-access-token',
+              expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+              idToken: _testIdToken,
+              tokenType: 'Bearer',
+              refreshToken: newerRefreshToken,
+            ).save();
+          }
+          release.complete();
+          final result = await logout;
+
+          expect(
+            result.status,
+            revokeStatus == HttpStatus.ok
+                ? LogoutStatus.success
+                : LogoutStatus.remoteFailure,
+          );
+          expect(client.identity, isNull);
+          expect(client.currentEvent!.type, AuthEventTypes.NotLoggedIn);
+          final stored = await OpenIdIdentity.load();
+          expect(stored?.accessToken, kept ? 'newer-access-token' : isNull);
+        });
+      }
+    }
+
+    group('a logout in flight when the client is disposed clears its own', () {
+      late Completer<void> revokeReceived;
+      late Completer<void> releaseRevoke;
+
+      setUp(() {
+        discoveryBody = jsonEncode({
+          ..._discoveryDocument(baseUri.toString()),
+          'revocation_endpoint': '$baseUri/revoke',
+        });
+        revokeReceived = Completer<void>();
+        releaseRevoke = Completer<void>();
+        revokeHandler = (request) async {
+          revokeReceived.complete();
+          await releaseRevoke.future;
+        };
+      });
+
+      for (final gap in [0, 5, 10, 20, 40, 80]) {
+        test('identity while a refresh is being saved (gap $gap ms)', () async {
+          final tokenReceived = Completer<void>();
+          final releaseToken = Completer<void>();
+          tokenHandler = (request) async {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request);
+          };
+          final (:client, events: _) = await createClient();
+          final logout = client.logout();
+          await revokeReceived.future;
+          final refresh = client.refresh();
+          await tokenReceived.future;
+          client.dispose();
+
+          storageDelay = const Duration(milliseconds: 5);
+          releaseToken.complete();
+          await Future<void>.delayed(Duration(milliseconds: gap));
+          releaseRevoke.complete();
+          await Future.wait([logout, refresh]);
+
+          expect(await OpenIdIdentity.load(), isNull);
+        });
+      }
+
+      for (final failedSaves in [1, 2]) {
+        test('old tokens after $failedSaves failed saves', () async {
+          tokenHandler = (request) =>
+              _writeRecoveredTokens(request, refreshToken: 'r$refreshAttempts');
+          final (:client, events: _) = await createClient();
+          writeFailureKey = 'ACCESS_TOKEN';
+          for (var i = 0; i < failedSaves; i++) {
+            await client.refresh();
+          }
+          writeFailureKey = null;
+          expect(client.identity!.refreshToken, 'r$failedSaves');
+          expect((await OpenIdIdentity.load())!.refreshToken, 'refresh-token');
+
+          final logout = client.logout();
+          await revokeReceived.future;
+          client.dispose();
+          releaseRevoke.complete();
+          await logout;
+
+          expect(await OpenIdIdentity.load(), isNull);
+        });
+      }
+
+      test('old tokens after a failed save and a refresh across dispose', () async {
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          if (refreshAttempts == 2) {
+            tokenReceived.complete();
+            await releaseToken.future;
+          }
+          _writeRecoveredTokens(request, refreshToken: 'r$refreshAttempts');
+        };
+        final (:client, events: _) = await createClient();
+        writeFailureKey = 'ACCESS_TOKEN';
+        await client.refresh();
+        writeFailureKey = null;
+
+        final logout = client.logout();
+        await revokeReceived.future;
+        final refresh = client.refresh();
+        await tokenReceived.future;
+        client.dispose();
+        releaseToken.complete();
+        await refresh;
+        releaseRevoke.complete();
+        await logout;
+
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+    });
+
+    test('a logout already waiting to clear storage when the client is disposed '
+        'keeps an identity stored since', () async {
+      discoveryBody = jsonEncode({
+        ..._discoveryDocument(baseUri.toString()),
+        'revocation_endpoint': '$baseUri/revoke',
+      });
+      final revokeReceived = Completer<void>();
+      final releaseRevoke = Completer<void>();
+      revokeHandler = (request) async {
+        revokeReceived.complete();
+        await releaseRevoke.future;
+      };
+      tokenHandler = _writeRecoveredTokens;
+      final (:client, events: _) = await createClient();
+      final logout = client.logout();
+      await revokeReceived.future;
+
+      // The clear has to wait for the save of a refresh that is still running.
+      final gate = failingWriteGate = Completer<void>();
+      final refresh = client.refresh();
+      await until(() => failingWriteGate == null);
+      releaseRevoke.complete();
+      await until(() => client.identity == null);
+
+      client.dispose();
+      await _saveIdentity(
+        accessToken: 'newer-access-token',
+        refreshToken: 'newer-refresh-token',
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      );
+      gate.complete();
+      await Future.wait([logout, refresh]);
+
+      expect((await OpenIdIdentity.load())?.accessToken, 'newer-access-token');
+    });
 
     group('a refresh in flight when the client is disposed', () {
       late Completer<void> release;
@@ -1163,7 +1358,11 @@ void main() {
   });
 }
 
-void _writeRecoveredTokens(HttpRequest request, {int expiresIn = 3600}) {
+void _writeRecoveredTokens(
+  HttpRequest request, {
+  int expiresIn = 3600,
+  String refreshToken = 'recovered-refresh-token',
+}) {
   request.response.headers.contentType = ContentType.json;
   request.response.write(
     jsonEncode({
@@ -1171,7 +1370,7 @@ void _writeRecoveredTokens(HttpRequest request, {int expiresIn = 3600}) {
       'token_type': 'Bearer',
       'expires_in': expiresIn,
       'id_token': _testIdToken,
-      'refresh_token': 'recovered-refresh-token',
+      'refresh_token': refreshToken,
     }),
   );
 }
@@ -1206,6 +1405,7 @@ Map<String, Object?> _discoveryDocument(String issuer) => {
 Future<void> _saveIdentity({
   required DateTime expiresAt,
   String accessToken = 'access-token',
+  String refreshToken = 'refresh-token',
   String? tenantId,
 }) {
   return OpenIdIdentity(
@@ -1213,7 +1413,7 @@ Future<void> _saveIdentity({
     expiresAt: expiresAt,
     idToken: _testIdToken,
     tokenType: 'Bearer',
-    refreshToken: 'refresh-token',
+    refreshToken: refreshToken,
   ).save(tenantId: tenantId);
 }
 
