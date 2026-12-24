@@ -4,11 +4,12 @@ part of 'openidconnect.dart';
 /// refresh handling, and auth lifecycle events.
 class OpenIdConnectClient {
   /// How many times a transiently failed token refresh is retried
-  /// automatically (when [autoRefresh] is enabled) before giving up.
-  static const int maxRefreshRetries = 3;
+  /// automatically (when [autoRefresh] is enabled) before giving up. With the
+  /// default delays the last retry runs about four minutes after the failure.
+  static const int maxRefreshRetries = 7;
 
   /// Delay before the first automatic refresh retry. It doubles on every
-  /// further retry (2s, 4s, 8s by default).
+  /// further retry (2s, 4s, 8s, ... 128s by default).
   @visibleForTesting
   static Duration refreshRetryBaseDelay = const Duration(seconds: 2);
 
@@ -37,6 +38,7 @@ class OpenIdConnectClient {
   bool _refreshing = false;
   bool _disposed = false;
   int _refreshRetryAttempt = 0;
+  Exception? _transientStartupFailure;
   String? _inFlightRefreshToken;
   OpenIdIdentity? _rotatedTokensForRevocation;
   String? _rotatedFromRefreshToken;
@@ -60,6 +62,31 @@ class OpenIdConnectClient {
 
   /// Creates and initializes an [OpenIdConnectClient], including any pending
   /// web startup authentication state and previously persisted identity.
+  ///
+  /// The outcome is reported through [currentEvent]:
+  ///
+  /// - [AuthEventTypes.Success]: a stored identity was loaded and its access
+  ///   token is usable.
+  /// - [AuthEventTypes.NotLoggedIn]: there is no usable session. A stored
+  ///   identity whose access token has expired is cleared when the authorization
+  ///   server rejects its refresh token, or when it has no refresh token.
+  /// - [AuthEventTypes.Error]: the access token has expired and refreshing it
+  ///   failed for a temporary reason (see [refresh]). The stored identity is
+  ///   kept, [hasTokenExpired] stays `true`, and with [autoRefresh] the refresh
+  ///   is retried in the background. A retry that succeeds raises
+  ///   [AuthEventTypes.Refresh] on [changes].
+  ///
+  /// With [autoRefresh] disabled nothing is refreshed once the access token has
+  /// expired: the identity is kept and [AuthEventTypes.NotLoggedIn] is raised.
+  /// The same happens when refreshing a token that is about to expire takes
+  /// longer than 15 seconds.
+  ///
+  /// When [redirectUrl] is set, the discovery document is fetched before the
+  /// stored identity is loaded. If it cannot be loaded, this method throws and
+  /// the stored identity is left untouched, so calling [create] again later can
+  /// still restore the session. Without a [redirectUrl] the document is fetched
+  /// only when a refresh needs it, and failing to load it counts as a temporary
+  /// refresh failure.
   static Future<OpenIdConnectClient> create({
     required String discoveryDocumentUrl,
     required String clientId,
@@ -114,19 +141,7 @@ class OpenIdConnectClient {
 
     if (_identity != null) {
       if (autoRefresh && !await _setupAutoRenew(startup: true)) {
-        // The refresh failed. An expired identity is discarded so the app
-        // starts cleanly logged out; a still-valid one is kept (a retry is
-        // already scheduled if the failure was transient).
-        if (_identity == null || hasTokenExpired) {
-          await _clearIdentityIgnoringErrors();
-        }
-        _raiseEvent(
-          AuthEvent(
-            _identity == null
-                ? AuthEventTypes.NotLoggedIn
-                : AuthEventTypes.Success,
-          ),
-        );
+        await _finishStartupAfterFailedRefresh();
         return;
       } else if (hasTokenExpired) {
         _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -139,13 +154,11 @@ class OpenIdConnectClient {
               startup: true,
             ).timeout(Duration(seconds: 15));
 
-            _raiseEvent(
-              AuthEvent(
-                isRefreshed || (_identity != null && !hasTokenExpired)
-                    ? AuthEventTypes.Success
-                    : AuthEventTypes.NotLoggedIn,
-              ),
-            );
+            if (isRefreshed) {
+              _raiseEvent(AuthEvent(AuthEventTypes.Success));
+            } else {
+              await _finishStartupAfterFailedRefresh();
+            }
             return;
           } on TimeoutException {
             _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -158,6 +171,28 @@ class OpenIdConnectClient {
     } else {
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
     }
+  }
+
+  /// Settles the identity and raises the single startup event after a refresh
+  /// that failed.
+  ///
+  /// A still-valid identity is kept. An expired one is kept when the failure was
+  /// transient (a retry is already scheduled if [autoRefresh] is enabled), and
+  /// discarded otherwise so the app starts cleanly logged out.
+  Future<void> _finishStartupAfterFailedRefresh() async {
+    if (_identity != null && !hasTokenExpired) {
+      _raiseEvent(AuthEvent(AuthEventTypes.Success));
+      return;
+    }
+
+    final failure = _transientStartupFailure;
+    if (_identity != null && failure != null) {
+      _raiseEvent(AuthEvent(AuthEventTypes.Error, message: failure.toString()));
+      return;
+    }
+
+    await _clearIdentityIgnoringErrors();
+    _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
   }
 
   void _cancelAutoRenewTimer() {
@@ -177,7 +212,7 @@ class OpenIdConnectClient {
   /// This is a broadcast stream, so multiple listeners can subscribe at the
   /// same time. Events are not buffered: listeners only receive events emitted
   /// after they subscribe. Read [currentEvent] for the latest event, including
-  /// the startup `NotLoggedIn` or `Success` raised during [create].
+  /// the startup `Success`, `NotLoggedIn` or `Error` raised during [create].
   Stream<AuthEvent> get changes => _eventStreamController.stream;
 
   /// The currently loaded identity, if any.
@@ -240,7 +275,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Password login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -272,7 +307,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Device-code login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -337,7 +372,7 @@ class OpenIdConnectClient {
       return _identity!;
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectError('Interactive login failed', e, stackTrace);
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityAfterFailedLogin();
       _raiseEvent(AuthEvent(AuthEventTypes.Error, message: e.toString()));
       throw AuthenticationException(e.toString());
     }
@@ -646,7 +681,7 @@ class OpenIdConnectClient {
   /// unparseable bodies, a 400 without an OAuth error) keeps the identity and
   /// refresh token and raises [AuthEventTypes.Error]. When [autoRefresh] is
   /// enabled, such transient failures are retried automatically up to
-  /// [maxRefreshRetries] times with exponential backoff (2s, 4s, 8s).
+  /// [maxRefreshRetries] times with exponential backoff (2s, 4s, 8s, ... 128s).
   Future<bool> refresh({bool raiseEvents = true}) =>
       _refresh(raiseEvents: raiseEvents);
 
@@ -665,8 +700,10 @@ class OpenIdConnectClient {
     while (_refreshing) {
       await Future<void>.delayed(Duration(milliseconds: 200));
     }
+    if (_disposed) return false;
 
     final generation = _sessionGeneration;
+    var refreshTokenSent = false;
     try {
       _refreshing = true;
       _cancelAutoRenewTimer();
@@ -678,11 +715,18 @@ class OpenIdConnectClient {
       }
       _inFlightRefreshToken = refreshToken;
 
-      await _verifyDiscoveryDocument();
-      if (_sessionGeneration != generation) {
+      try {
+        await _verifyDiscoveryDocument();
+      } on ArgumentError catch (e) {
+        // Not a discovery document, e.g. a captive portal page. Handle it as a
+        // transient failure like any other unusable response.
+        throw FormatException(e.message.toString());
+      }
+      if (_disposed || _sessionGeneration != generation) {
         return false;
       }
 
+      refreshTokenSent = true;
       final response = await OpenIdConnect.refreshToken(
         request: RefreshRequest(
           clientId: clientId,
@@ -701,6 +745,17 @@ class OpenIdConnectClient {
         return false;
       }
 
+      // After dispose() the rotated tokens must still be saved, because the old
+      // refresh token may be used up. Another client may have replaced the
+      // stored identity in the meantime; leave that one alone.
+      if (_disposed) {
+        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        if (stored?.refreshToken != refreshToken ||
+            stored?.accessToken != _identity?.accessToken) {
+          return false;
+        }
+      }
+
       await _completeLogin(response);
 
       if (_sessionGeneration != generation || _identity == null) {
@@ -709,7 +764,7 @@ class OpenIdConnectClient {
 
       _refreshRetryAttempt = 0;
 
-      if (autoRefresh) {
+      if (autoRefresh && !_disposed) {
         var refreshTime = _identity!.expiresAt.difference(
           DateTime.now().toUtc(),
         );
@@ -722,29 +777,32 @@ class OpenIdConnectClient {
 
       return true;
     } on Exception catch (e, stackTrace) {
-      // A logout or new login happened while this refresh was in flight; the
-      // failure belongs to a session that no longer exists, so leave the
-      // current one alone.
-      if (_sessionGeneration != generation) {
+      // A logout, new login or dispose() happened while this refresh was in
+      // flight; the failure belongs to a session that no longer exists, so
+      // leave the current one (possibly another client's) alone.
+      if (_disposed || _sessionGeneration != generation) {
         return false;
       }
 
-      final rejected = _isRefreshTokenRejection(e);
+      // A 401 or 400 for the discovery document says nothing about the refresh
+      // token.
+      final rejected = refreshTokenSent && _isRefreshTokenRejection(e);
       final expired = identity == null || hasTokenExpired;
 
       if (startup) {
-        // Startup raises its own single NotLoggedIn event. An expired identity
-        // is discarded whatever the failure was; a still-valid one is kept and,
-        // for transient failures, retried.
+        // Startup raises its own single event, see
+        // _finishStartupAfterFailedRefresh. The same rule as below applies: an
+        // expired identity is discarded only when the server rejected it.
         logOpenIdConnectWarning(
           'Token refresh failed during startup',
           e,
           stackTrace,
         );
-        if (expired) {
-          await _clearIdentityIgnoringErrors();
-        } else if (!rejected) {
+        if (!rejected) {
+          _transientStartupFailure = e;
           _scheduleRefreshRetry();
+        } else if (expired) {
+          await _clearIdentityIgnoringErrors();
         }
         return false;
       }
@@ -861,6 +919,14 @@ class OpenIdConnectClient {
     return _sessionGeneration == generation && _identity == null;
   }
 
+  /// Discards the identity after a failed login, unless the client was disposed
+  /// while the login was running: the stored identity may then belong to a newer
+  /// client.
+  Future<void> _clearIdentityAfterFailedLogin() async {
+    if (_disposed) return;
+    await _clearIdentityIgnoringErrors();
+  }
+
   Future<bool> _clearIdentityIgnoringErrors() async {
     try {
       return await _clearCurrentIdentity();
@@ -876,6 +942,7 @@ class OpenIdConnectClient {
 
   void _raiseEvent(AuthEvent evt) {
     currentEvent = evt;
+    if (_disposed) return;
     _eventStreamController.sink.add(evt);
   }
 

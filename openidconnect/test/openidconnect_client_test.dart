@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:openidconnect/openidconnect.dart';
 import 'package:openidconnect_platform_interface/openidconnect_platform_interface.dart';
 
@@ -387,6 +388,8 @@ void main() {
     late HttpServer server;
     late Uri baseUri;
     late int refreshAttempts;
+    late int discoveryStatus;
+    String? discoveryBody;
     late FutureOr<void> Function(HttpRequest) tokenHandler;
 
     setUp(() async {
@@ -399,13 +402,17 @@ void main() {
         OpenIdConnectClient.refreshRetryBaseDelay = const Duration(seconds: 2);
       });
       refreshAttempts = 0;
+      discoveryStatus = HttpStatus.ok;
+      discoveryBody = null;
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       baseUri = Uri.parse('http://${server.address.address}:${server.port}');
       server.listen((request) async {
         if (request.uri.path == '/.well-known/openid-configuration') {
+          request.response.statusCode = discoveryStatus;
           request.response.headers.contentType = ContentType.json;
           request.response.write(
-            jsonEncode(_discoveryDocument(baseUri.toString())),
+            discoveryBody ??
+                jsonEncode(_discoveryDocument(baseUri.toString())),
           );
           await request.response.close();
         } else if (request.uri.path == '/token') {
@@ -440,6 +447,14 @@ void main() {
       final events = <AuthEvent>[];
       client.changes.listen(events.add);
       return (client: client, events: events);
+    }
+
+    Future<void> until(bool Function() condition) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!condition()) {
+        if (DateTime.now().isAfter(deadline)) fail('condition not met in time');
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
     }
 
     test('keeps the identity when the token endpoint is unreachable', () async {
@@ -620,6 +635,174 @@ void main() {
       expect(events.map((e) => e.type), [AuthEventTypes.Error]);
     });
 
+    for (final (name, status, body) in [
+      ('answers 401', HttpStatus.unauthorized, null),
+      ('returns a captive portal page', HttpStatus.ok, '<html>Sign in</html>'),
+    ]) {
+      test('keeps the identity when the discovery request $name', () async {
+        discoveryStatus = status;
+        discoveryBody = body;
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 0);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+    }
+
+    for (final (name, answer) in <(String, Future<void> Function(HttpRequest))>[
+      for (final status in [502, 503, 504])
+        ('answers $status', (request) async => request.response.statusCode = status),
+      (
+        'drops the connection after reading the request',
+        (request) async {
+          await request.drain<void>();
+          (await request.response.detachSocket(writeHeaders: false)).destroy();
+        },
+      ),
+    ]) {
+      test('sends the refresh token only once when the server $name', () async {
+        // Single-use refresh token: the server redeems it, then the response is
+        // lost, so sending it again would be answered with invalid_grant.
+        tokenHandler = (request) async {
+          if (refreshAttempts == 1) return answer(request);
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 1);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+    }
+
+    for (final disposed in [true, false]) {
+      test('a failed login ${disposed ? 'keeps' : 'clears'} the stored identity '
+          'when the client was ${disposed ? '' : 'not '}disposed', () async {
+        final received = Completer<void>();
+        final release = Completer<void>();
+        tokenHandler = (request) async {
+          received.complete();
+          await release.future;
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final (:client, events: _) = await createClient();
+        final login = expectLater(
+          client.loginWithPassword(userName: 'alice', password: 'wrong'),
+          throwsA(isA<AuthenticationException>()),
+        );
+        await received.future;
+        if (disposed) client.dispose();
+        release.complete();
+        await login;
+
+        expect(await OpenIdIdentity.load(), disposed ? isNotNull : isNull);
+      });
+    }
+
+    group('a refresh in flight when the client is disposed', () {
+      late Completer<void> release;
+      late Completer<void> received;
+
+      // Starts a refresh, disposes the client once the server has the request,
+      // and then lets the server answer.
+      Future<bool> refreshAcrossDispose(
+        FutureOr<void> Function(HttpRequest) answer, {
+        Future<void> Function()? afterDispose,
+      }) async {
+        release = Completer<void>();
+        received = Completer<void>();
+        tokenHandler = (request) async {
+          received.complete();
+          await release.future;
+          await answer(request);
+        };
+        final (:client, events: _) = await createClient();
+        final pending = client.refresh();
+        await received.future;
+        client.dispose();
+        await afterDispose?.call();
+        release.complete();
+        return pending;
+      }
+
+      test('does not clear the stored identity when rejected', () async {
+        final refreshed = await refreshAcrossDispose((request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        });
+
+        expect(refreshed, isFalse);
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('saves the rotated tokens', () async {
+        await refreshAcrossDispose(_writeRecoveredTokens);
+
+        final stored = await OpenIdIdentity.load();
+        expect(stored!.refreshToken, 'recovered-refresh-token');
+      });
+
+      for (final (name, refreshToken) in [
+        ('a rotated', 'newer-refresh-token'),
+        ('the same', 'refresh-token'),
+      ]) {
+        test('does not overwrite an identity stored since with $name refresh token', () async {
+          await refreshAcrossDispose(
+            _writeRecoveredTokens,
+            afterDispose: () => OpenIdIdentity(
+              accessToken: 'newer-access-token',
+              expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+              idToken: _testIdToken,
+              tokenType: 'Bearer',
+              refreshToken: refreshToken,
+            ).save(),
+          );
+
+          final stored = await OpenIdIdentity.load();
+          expect(stored!.accessToken, 'newer-access-token');
+          expect(stored.refreshToken, refreshToken);
+        });
+      }
+
+      for (final succeeds in [true, false]) {
+        test('does not refresh again when the retry ${succeeds ? 'succeeds' : 'fails'}', () async {
+          final retryReceived = Completer<void>();
+          final releaseRetry = Completer<void>();
+          tokenHandler = (request) async {
+            if (refreshAttempts == 2) {
+              retryReceived.complete();
+              await releaseRetry.future;
+            }
+            if (refreshAttempts < 2 || !succeeds) {
+              request.response.statusCode = HttpStatus.internalServerError;
+              return;
+            }
+            // Expires at once, so a client that is still live renews at once.
+            _writeRecoveredTokens(request, expiresIn: 1);
+          };
+          final (:client, events: _) = await createClient(autoRefresh: true);
+          await retryReceived.future;
+          client.dispose();
+          releaseRetry.complete();
+
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          expect(refreshAttempts, 2);
+          expect(await OpenIdIdentity.load(), isNotNull);
+        });
+      }
+    });
+
     test('a refresh failure after logout does not touch the newer state', () async {
       final release = Completer<void>();
       tokenHandler = (request) async {
@@ -646,14 +829,6 @@ void main() {
       Future<void> saveAboutToExpire() => _saveIdentity(
         expiresAt: DateTime.now().toUtc().add(const Duration(seconds: 30)),
       );
-
-      Future<void> until(bool Function() condition) async {
-        final deadline = DateTime.now().add(const Duration(seconds: 5));
-        while (!condition()) {
-          if (DateTime.now().isAfter(deadline)) fail('condition not met in time');
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-      }
 
       test('retries with backoff after a transient failure and recovers', () async {
         await saveAboutToExpire();
@@ -682,7 +857,8 @@ void main() {
         expect(events.map((e) => e.type), contains(AuthEventTypes.Refresh));
       });
 
-      test('gives up after three retries and keeps the identity', () async {
+      test('gives up after maxRefreshRetries and keeps the identity', () async {
+        OpenIdConnectClient.refreshRetryBaseDelay = const Duration(milliseconds: 2);
         await saveAboutToExpire();
         tokenHandler = (request) {
           request.response.statusCode = HttpStatus.internalServerError;
@@ -690,13 +866,18 @@ void main() {
         };
         final (:client, :events) = await createClient(autoRefresh: true);
 
-        await until(() => refreshAttempts >= 4);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        const retries = OpenIdConnectClient.maxRefreshRetries;
+        await until(() => refreshAttempts > retries);
+        // Longer than the delay before one more retry would be (256 ms).
+        await Future<void>.delayed(const Duration(milliseconds: 500));
 
-        // 1 startup attempt + exactly 3 retries.
-        expect(refreshAttempts, 4);
+        // 1 startup attempt + the retries.
+        expect(refreshAttempts, 1 + retries);
         expect(client.identity, isNotNull);
-        expect(events.where((e) => e.type == AuthEventTypes.Error), hasLength(3));
+        expect(
+          events.where((e) => e.type == AuthEventTypes.Error),
+          hasLength(retries),
+        );
       });
 
       test('does not retry a rejected refresh token', () async {
@@ -726,19 +907,117 @@ void main() {
     });
 
     group('startup with an expired token', () {
-      test('clears the identity and only reports NotLoggedIn on a transient failure', () async {
+      test('keeps the identity and reports Error on a transient failure', () async {
+        OpenIdConnectClient.refreshRetryBaseDelay = const Duration(milliseconds: 2);
         tokenHandler = (request) {
           request.response.statusCode = HttpStatus.internalServerError;
           request.response.write('<!DOCTYPE html><html>boom</html>');
         };
         final (:client, :events) = await createClient(autoRefresh: true);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
 
+        expect(client.currentEvent!.type, AuthEventTypes.Error);
+        expect(client.currentEvent!.message, isNotEmpty);
+        expect(client.identity!.refreshToken, 'refresh-token');
+        expect(client.hasTokenExpired, isTrue);
+        expect((await OpenIdIdentity.load())!.refreshToken, 'refresh-token');
+
+        // 1 startup attempt + the retries, each reporting an Error.
+        const retries = OpenIdConnectClient.maxRefreshRetries;
+        await until(() => refreshAttempts > retries);
+        // Longer than the delay before one more retry would be (256 ms).
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(refreshAttempts, 1 + retries);
+        expect(
+          events.map((e) => e.type),
+          List.filled(retries, AuthEventTypes.Error),
+        );
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('recovers when a retry succeeds', () async {
+        tokenHandler = (request) {
+          if (refreshAttempts < 2) {
+            request.response.statusCode = HttpStatus.internalServerError;
+            return;
+          }
+          _writeRecoveredTokens(request);
+        };
+        final (:client, :events) = await createClient(autoRefresh: true);
+        expect(client.currentEvent!.type, AuthEventTypes.Error);
+
+        await until(() => events.isNotEmpty);
+        expect(events.map((e) => e.type), [AuthEventTypes.Refresh]);
+        expect(client.identity!.accessToken, 'recovered-access-token');
+        expect(client.hasTokenExpired, isFalse);
+        final stored = await OpenIdIdentity.load();
+        expect(stored!.accessToken, 'recovered-access-token');
+        expect(stored.refreshToken, 'recovered-refresh-token');
+      });
+
+      test('a new client recovers the session after a failed startup', () async {
+        tokenHandler = (request) {
+          request.response.statusCode = HttpStatus.internalServerError;
+        };
+        final (client: first, events: _) = await createClient(autoRefresh: true);
+        first.dispose();
+
+        tokenHandler = _writeRecoveredTokens;
+        final (:client, events: _) = await createClient(autoRefresh: true);
+        expect(client.currentEvent, const AuthEvent(AuthEventTypes.Success));
+        expect(client.identity!.accessToken, 'recovered-access-token');
+      });
+
+      test('clears the identity when a retry is rejected', () async {
+        tokenHandler = (request) {
+          if (refreshAttempts < 2) {
+            request.response.statusCode = HttpStatus.internalServerError;
+            return;
+          }
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        final (:client, :events) = await createClient(autoRefresh: true);
+        expect(client.identity, isNotNull);
+
+        await until(() => events.isNotEmpty);
+        expect(events.map((e) => e.type), [AuthEventTypes.NotLoggedIn]);
+        expect(client.identity, isNull);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      test('clears an identity that has no refresh token', () async {
+        storage.removeWhere((key, _) => key.contains('REFRESH_TOKEN'));
+        final (:client, events: _) = await createClient(autoRefresh: true);
+
+        expect(refreshAttempts, 0);
         expect(client.currentEvent, const AuthEvent(AuthEventTypes.NotLoggedIn));
         expect(client.identity, isNull);
         expect(await OpenIdIdentity.load(), isNull);
-        expect(refreshAttempts, 1, reason: 'no retry once the identity is gone');
-        expect(events, isEmpty);
+      });
+
+      test('keeps the identity when the discovery request answers 401', () async {
+        discoveryStatus = HttpStatus.unauthorized;
+        final (:client, events: _) = await createClient(autoRefresh: true);
+        client.dispose();
+
+        expect(refreshAttempts, 0);
+        expect(client.currentEvent!.type, AuthEventTypes.Error);
+        expect(client.identity, isNotNull);
+        expect(await OpenIdIdentity.load(), isNotNull);
+      });
+
+      test('retries after a captive portal page and then recovers', () async {
+        discoveryBody = '<html>Sign in</html>';
+        tokenHandler = _writeRecoveredTokens;
+        final (:client, :events) = await createClient(autoRefresh: true);
+        expect(client.currentEvent!.type, AuthEventTypes.Error);
+        expect(client.identity, isNotNull);
+
+        await until(() => events.isNotEmpty);
+        expect(events.first.type, AuthEventTypes.Error);
+        discoveryBody = null;
+        await until(() => events.last.type == AuthEventTypes.Refresh);
+        expect(client.identity!.accessToken, 'recovered-access-token');
       });
 
       test('stays logged in when the token is still valid and refresh fails transiently', () async {
@@ -755,16 +1034,25 @@ void main() {
         expect(client.identity, isNotNull);
       });
 
-      test('clears the identity on a rejection', () async {
-        tokenHandler = (request) {
-          request.response.statusCode = HttpStatus.unauthorized;
-        };
-        final (:client, :events) = await createClient(autoRefresh: true);
+      for (final (status, body) in [
+        (HttpStatus.unauthorized, ''),
+        (HttpStatus.badRequest, '{"error": "invalid_grant"}'),
+      ]) {
+        test('clears the identity on a $status rejection', () async {
+          tokenHandler = (request) {
+            request.response.statusCode = status;
+            request.response.write(body);
+          };
+          final (:client, :events) = await createClient(autoRefresh: true);
+          await Future<void>.delayed(const Duration(milliseconds: 300));
 
-        expect(client.currentEvent, const AuthEvent(AuthEventTypes.NotLoggedIn));
-        expect(client.identity, isNull);
-        expect(await OpenIdIdentity.load(), isNull);
-      });
+          expect(client.currentEvent, const AuthEvent(AuthEventTypes.NotLoggedIn));
+          expect(client.identity, isNull);
+          expect(await OpenIdIdentity.load(), isNull);
+          expect(refreshAttempts, 1, reason: 'a rejection is not retried');
+          expect(events, isEmpty);
+        });
+      }
     });
 
     for (final code in [
@@ -793,6 +1081,99 @@ void main() {
       });
     }
   });
+
+  // Runs on fake time, so a wait inside create() shows up as a failure and the
+  // real retry delay costs nothing.
+  group('startup with an expired token', () {
+    for (final (name, fail) in <(String, http.Response Function())>[
+      (
+        'the token endpoint refuses the connection',
+        () => throw const SocketException('Connection refused'),
+      ),
+      (
+        'a proxy answers 502 with an HTML body',
+        () => http.Response('<html>Bad Gateway</html>', HttpStatus.badGateway),
+      ),
+    ]) {
+      testWidgets('keeps the identity and recovers when $name', (tester) async {
+        await _saveIdentity(
+          expiresAt: DateTime.now().toUtc().subtract(const Duration(minutes: 5)),
+        );
+        var available = false;
+        var tokenRequests = 0;
+        final httpClient = MockClient((request) async {
+          if (request.url.path != '/token') {
+            return http.Response(
+              jsonEncode(_discoveryDocument('https://idp.example')),
+              HttpStatus.ok,
+            );
+          }
+          tokenRequests++;
+          if (!available) return fail();
+          return http.Response(
+            jsonEncode({
+              'access_token': 'recovered-access-token',
+              'token_type': 'Bearer',
+              'expires_in': 3600,
+              'id_token': _testIdToken,
+              'refresh_token': 'recovered-refresh-token',
+            }),
+            HttpStatus.ok,
+          );
+        });
+
+        OpenIdConnectClient? client;
+        final events = <AuthEvent>[];
+        unawaited(
+          http.runWithClient(() async {
+            client = await OpenIdConnectClient.create(
+              discoveryDocumentUrl:
+                  'https://idp.example/.well-known/openid-configuration',
+              clientId: 'client-id',
+              encryptionKey: 'unused',
+            );
+            client!.changes.listen(events.add);
+          }, () => httpClient),
+        );
+        for (var i = 0; client == null && i < 100; i++) {
+          await tester.pump();
+        }
+
+        expect(client, isNotNull, reason: 'create() must not wait');
+        expect(tokenRequests, 1, reason: 'the refresh token is sent once');
+        expect(client!.currentEvent!.type, AuthEventTypes.Error);
+        expect(client!.identity!.refreshToken, 'refresh-token');
+        expect(client!.hasTokenExpired, isTrue);
+        expect((await OpenIdIdentity.load())!.refreshToken, 'refresh-token');
+
+        // The outage lasts two minutes; the client recovers without help.
+        await tester.pump(const Duration(minutes: 2));
+        expect(events.map((e) => e.type), everyElement(AuthEventTypes.Error));
+        available = true;
+        await tester.pump(const Duration(minutes: 3));
+        expect(events.last.type, AuthEventTypes.Refresh);
+        expect(client!.identity!.accessToken, 'recovered-access-token');
+        expect(
+          (await OpenIdIdentity.load())!.refreshToken,
+          'recovered-refresh-token',
+        );
+        client!.dispose();
+      });
+    }
+  });
+}
+
+void _writeRecoveredTokens(HttpRequest request, {int expiresIn = 3600}) {
+  request.response.headers.contentType = ContentType.json;
+  request.response.write(
+    jsonEncode({
+      'access_token': 'recovered-access-token',
+      'token_type': 'Bearer',
+      'expires_in': expiresIn,
+      'id_token': _testIdToken,
+      'refresh_token': 'recovered-refresh-token',
+    }),
+  );
 }
 
 /// Delegates discovery to a real client but fails token requests the way a

@@ -1,5 +1,18 @@
 # Change Log
 
+## [3.2.2] - December 24th, 2026
+
+- Fixes [#103](https://github.com/4D-Technologies/openidconnect_flutter/issues/103): `OpenIdConnectClient.create()` no longer signs the user out when the stored access token has expired and the refresh fails for a transient reason. The identity and refresh token are kept, `AuthEventTypes.Error` is raised instead of `NotLoggedIn`, and with `autoRefresh` the usual retries are scheduled. A retry that succeeds raises `AuthEventTypes.Refresh`.
+- After such a startup `identity` is not null while `hasTokenExpired` is `true`. Check `hasTokenExpired`, `isLoggedIn()` or `verifyToken()` before treating the session as usable.
+- A refresh token rejected at startup still clears the identity and raises only `AuthEventTypes.NotLoggedIn`.
+- A `400` or `401` response to the discovery request is no longer mistaken for a rejected refresh token, at startup or in `refresh()`.
+- A discovery response that is not a discovery document (such as a captive portal page) during a refresh is treated as a transient failure instead of throwing an `ArgumentError` out of `create()`, `refresh()` or the automatic retry. `create()` with a `redirectUrl` still throws when the discovery document cannot be loaded.
+- A refresh that is still in flight when the client is disposed no longer clears or overwrites an identity stored by a newer client, schedules further refreshes, or throws `StateError`.
+- Fixes [#102](https://github.com/4D-Technologies/openidconnect_flutter/issues/102): `OpenIdConnect.refreshToken` sends the refresh request once instead of up to 8 times. A 502/503/504 no longer makes the HTTP layer resend a refresh token that the provider may already have used, and `create()` and `refresh()` no longer wait about 50 seconds while the token endpoint is down. Code that calls `OpenIdConnect.refreshToken` directly, or uses `autoRefresh: false`, now sees such a failure on the first attempt and decides itself when to try again.
+- `OpenIdConnectClient.maxRefreshRetries` is now 7 instead of 3 (2s, 4s, 8s, ... 128s), so that with `autoRefresh` the client still recovers by itself from an outage of a few minutes now that the HTTP layer no longer retries.
+- A login that fails after its client was disposed no longer clears an identity stored by a newer client.
+- Document what `create()` does when the discovery document cannot be loaded.
+
 ## [3.2.1] - November 14th, 2026
 
 - Fixes [#98](https://github.com/4D-Technologies/openidconnect_flutter/issues/98): `OpenIdConnectClient.refresh()` no longer signs the user out when the access token has expired and the refresh request fails for a transient reason (connection refused, timeout, 5xx / proxy error, 429, non-JSON or malformed token response). The identity and refresh token are kept and `AuthEventTypes.Error` is raised.
