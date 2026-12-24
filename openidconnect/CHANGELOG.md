@@ -1,5 +1,12 @@
 # Change Log
 
+## [3.2.4] - December 24th, 2026
+
+- Being offline no longer makes `create()` wait about 50 seconds. Startup and refresh request the discovery document once, waiting at most 15 seconds, and the client's own retries take over. `OpenIdConnect.getConfiguration` and the login and logout methods retry as before.
+- On native platforms `create()` with a `redirectUrl` no longer throws when the discovery document cannot be requested: the stored identity is loaded and startup carries on. `configuration` is then `null` until a refresh, login or logout loads it. The web still throws.
+- Each login now has a session id, stored with the identity and kept across token refreshes. `logout()` uses it to clear its own session even when another client has refreshed it, and to leave a newer login alone, whether or not the client has been disposed.
+- Clients in the same app that share a `tenantId` now take turns using storage. When one logs a session out, the others holding it drop it and raise `AuthEventTypes.NotLoggedIn`. This does not reach other browser tabs or isolates.
+
 ## [3.2.3] - December 24th, 2026
 
 - `logout()` and `logoutInteractive()` that are still running when their client is disposed no longer clear a different identity (one with other tokens) that a newer client stored in the meantime.

@@ -109,10 +109,17 @@ class OpenIdConnect {
   /// is missing required OpenID Connect metadata fields.
   static Future<OpenIdConfiguration> getConfiguration(
     String discoveryDocumentUri,
-  ) async {
-    final response = await httpRetry(
-      () => http.get(Uri.parse(discoveryDocumentUri)),
-    );
+  ) => _getConfiguration(discoveryDocumentUri);
+
+  static Future<OpenIdConfiguration> _getConfiguration(
+    String discoveryDocumentUri, {
+    int maxAttempts = 8,
+    Duration? timeout,
+  }) async {
+    final response = await httpRetry(() {
+      final request = http.get(Uri.parse(discoveryDocumentUri));
+      return timeout == null ? request : request.timeout(timeout);
+    }, maxAttempts: maxAttempts);
     if (response == null) {
       final error = ArgumentError(
         "The discovery document could not be found at: $discoveryDocumentUri",
