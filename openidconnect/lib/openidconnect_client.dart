@@ -4,11 +4,12 @@ part of 'openidconnect.dart';
 /// refresh handling, and auth lifecycle events.
 class OpenIdConnectClient {
   /// How many times a transiently failed token refresh is retried
-  /// automatically (when [autoRefresh] is enabled) before giving up.
-  static const int maxRefreshRetries = 3;
+  /// automatically (when [autoRefresh] is enabled) before giving up. With the
+  /// default delays the last retry runs about four minutes after the failure.
+  static const int maxRefreshRetries = 7;
 
   /// Delay before the first automatic refresh retry. It doubles on every
-  /// further retry (2s, 4s, 8s by default).
+  /// further retry (2s, 4s, 8s, ... 128s by default).
   @visibleForTesting
   static Duration refreshRetryBaseDelay = const Duration(seconds: 2);
 
@@ -680,7 +681,7 @@ class OpenIdConnectClient {
   /// unparseable bodies, a 400 without an OAuth error) keeps the identity and
   /// refresh token and raises [AuthEventTypes.Error]. When [autoRefresh] is
   /// enabled, such transient failures are retried automatically up to
-  /// [maxRefreshRetries] times with exponential backoff (2s, 4s, 8s).
+  /// [maxRefreshRetries] times with exponential backoff (2s, 4s, 8s, ... 128s).
   Future<bool> refresh({bool raiseEvents = true}) =>
       _refresh(raiseEvents: raiseEvents);
 

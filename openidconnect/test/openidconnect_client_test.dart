@@ -857,7 +857,8 @@ void main() {
         expect(events.map((e) => e.type), contains(AuthEventTypes.Refresh));
       });
 
-      test('gives up after three retries and keeps the identity', () async {
+      test('gives up after maxRefreshRetries and keeps the identity', () async {
+        OpenIdConnectClient.refreshRetryBaseDelay = const Duration(milliseconds: 2);
         await saveAboutToExpire();
         tokenHandler = (request) {
           request.response.statusCode = HttpStatus.internalServerError;
@@ -865,13 +866,18 @@ void main() {
         };
         final (:client, :events) = await createClient(autoRefresh: true);
 
-        await until(() => refreshAttempts >= 4);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        const retries = OpenIdConnectClient.maxRefreshRetries;
+        await until(() => refreshAttempts > retries);
+        // Longer than the delay before one more retry would be (256 ms).
+        await Future<void>.delayed(const Duration(milliseconds: 500));
 
-        // 1 startup attempt + exactly 3 retries.
-        expect(refreshAttempts, 4);
+        // 1 startup attempt + the retries.
+        expect(refreshAttempts, 1 + retries);
         expect(client.identity, isNotNull);
-        expect(events.where((e) => e.type == AuthEventTypes.Error), hasLength(3));
+        expect(
+          events.where((e) => e.type == AuthEventTypes.Error),
+          hasLength(retries),
+        );
       });
 
       test('does not retry a rejected refresh token', () async {
@@ -902,6 +908,7 @@ void main() {
 
     group('startup with an expired token', () {
       test('keeps the identity and reports Error on a transient failure', () async {
+        OpenIdConnectClient.refreshRetryBaseDelay = const Duration(milliseconds: 2);
         tokenHandler = (request) {
           request.response.statusCode = HttpStatus.internalServerError;
           request.response.write('<!DOCTYPE html><html>boom</html>');
@@ -914,11 +921,16 @@ void main() {
         expect(client.hasTokenExpired, isTrue);
         expect((await OpenIdIdentity.load())!.refreshToken, 'refresh-token');
 
-        // 1 startup attempt + exactly 3 retries, each reporting an Error.
-        await until(() => refreshAttempts >= 4);
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        expect(refreshAttempts, 4);
-        expect(events.map((e) => e.type), List.filled(3, AuthEventTypes.Error));
+        // 1 startup attempt + the retries, each reporting an Error.
+        const retries = OpenIdConnectClient.maxRefreshRetries;
+        await until(() => refreshAttempts > retries);
+        // Longer than the delay before one more retry would be (256 ms).
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        expect(refreshAttempts, 1 + retries);
+        expect(
+          events.map((e) => e.type),
+          List.filled(retries, AuthEventTypes.Error),
+        );
         expect(await OpenIdIdentity.load(), isNotNull);
       });
 
@@ -1134,10 +1146,12 @@ void main() {
         expect(client!.hasTokenExpired, isTrue);
         expect((await OpenIdIdentity.load())!.refreshToken, 'refresh-token');
 
+        // The outage lasts two minutes; the client recovers without help.
+        await tester.pump(const Duration(minutes: 2));
+        expect(events.map((e) => e.type), everyElement(AuthEventTypes.Error));
         available = true;
-        await tester.pump(const Duration(seconds: 3));
-        expect(tokenRequests, 2);
-        expect(events.map((e) => e.type), [AuthEventTypes.Refresh]);
+        await tester.pump(const Duration(minutes: 3));
+        expect(events.last.type, AuthEventTypes.Refresh);
         expect(client!.identity!.accessToken, 'recovered-access-token');
         expect(
           (await OpenIdIdentity.load())!.refreshToken,
