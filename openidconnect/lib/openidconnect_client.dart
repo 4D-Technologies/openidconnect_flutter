@@ -749,7 +749,10 @@ class OpenIdConnectClient {
       // stored identity in the meantime; leave that one alone.
       if (_disposed) {
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
-        if (stored?.refreshToken != refreshToken) return false;
+        if (stored?.refreshToken != refreshToken ||
+            stored?.accessToken != _identity?.accessToken) {
+          return false;
+        }
       }
 
       await _completeLogin(response);

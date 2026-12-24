@@ -697,21 +697,54 @@ void main() {
         expect(stored!.refreshToken, 'recovered-refresh-token');
       });
 
-      test('does not overwrite an identity stored since', () async {
-        await refreshAcrossDispose(
-          _writeRecoveredTokens,
-          afterDispose: () => OpenIdIdentity(
-            accessToken: 'newer-access-token',
-            expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
-            idToken: _testIdToken,
-            tokenType: 'Bearer',
-            refreshToken: 'newer-refresh-token',
-          ).save(),
-        );
+      for (final (name, refreshToken) in [
+        ('a rotated', 'newer-refresh-token'),
+        ('the same', 'refresh-token'),
+      ]) {
+        test('does not overwrite an identity stored since with $name refresh token', () async {
+          await refreshAcrossDispose(
+            _writeRecoveredTokens,
+            afterDispose: () => OpenIdIdentity(
+              accessToken: 'newer-access-token',
+              expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+              idToken: _testIdToken,
+              tokenType: 'Bearer',
+              refreshToken: refreshToken,
+            ).save(),
+          );
 
-        final stored = await OpenIdIdentity.load();
-        expect(stored!.refreshToken, 'newer-refresh-token');
-      });
+          final stored = await OpenIdIdentity.load();
+          expect(stored!.accessToken, 'newer-access-token');
+          expect(stored.refreshToken, refreshToken);
+        });
+      }
+
+      for (final succeeds in [true, false]) {
+        test('does not refresh again when the retry ${succeeds ? 'succeeds' : 'fails'}', () async {
+          final retryReceived = Completer<void>();
+          final releaseRetry = Completer<void>();
+          tokenHandler = (request) async {
+            if (refreshAttempts == 2) {
+              retryReceived.complete();
+              await releaseRetry.future;
+            }
+            if (refreshAttempts < 2 || !succeeds) {
+              request.response.statusCode = HttpStatus.internalServerError;
+              return;
+            }
+            // Expires at once, so a client that is still live renews at once.
+            _writeRecoveredTokens(request, expiresIn: 1);
+          };
+          final (:client, events: _) = await createClient(autoRefresh: true);
+          await retryReceived.future;
+          client.dispose();
+          releaseRetry.complete();
+
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          expect(refreshAttempts, 2);
+          expect(await OpenIdIdentity.load(), isNotNull);
+        });
+      }
     });
 
     test('a refresh failure after logout does not touch the newer state', () async {
@@ -1056,13 +1089,13 @@ void main() {
   });
 }
 
-void _writeRecoveredTokens(HttpRequest request) {
+void _writeRecoveredTokens(HttpRequest request, {int expiresIn = 3600}) {
   request.response.headers.contentType = ContentType.json;
   request.response.write(
     jsonEncode({
       'access_token': 'recovered-access-token',
       'token_type': 'Bearer',
-      'expires_in': 3600,
+      'expires_in': expiresIn,
       'id_token': _testIdToken,
       'refresh_token': 'recovered-refresh-token',
     }),
