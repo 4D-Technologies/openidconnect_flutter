@@ -1,5 +1,19 @@
 part of 'openidconnect.dart';
 
+/// What [OpenIdConnectClient] may remove from shared storage when it clears its
+/// identity.
+enum _ClearScope {
+  /// Whatever is stored.
+  everything,
+
+  /// The same login, whichever client refreshed it last. Used by logout.
+  ownLogin,
+
+  /// Only the tokens this client holds. Used when they are rejected or unusable,
+  /// which says nothing about tokens another client stored.
+  ownTokens,
+}
+
 /// High-level client wrapper that manages discovery, persisted identity,
 /// refresh handling, and auth lifecycle events.
 class OpenIdConnectClient {
@@ -94,15 +108,19 @@ class OpenIdConnectClient {
   /// The same happens when refreshing a token that is about to expire takes
   /// longer than 15 seconds.
   ///
-  /// Startup requests the discovery document once, waiting at most 15 seconds,
-  /// so that being offline does not delay this method. A request that fails
-  /// while refreshing counts as a temporary refresh failure.
+  /// Startup and refresh do not wait out the retries for the discovery document
+  /// (the web still makes up to three quick attempts at startup), so an offline
+  /// device does not hold this method up. A request that hangs is abandoned
+  /// after 15 seconds, which can happen twice when the stored token has expired.
+  /// A request that fails while refreshing counts as a temporary refresh
+  /// failure.
   ///
   /// When [redirectUrl] is set the document is also requested before the stored
   /// identity is loaded. On native platforms startup carries on if that request
   /// fails. On the web it is needed to complete a redirect login, so this method
-  /// throws and leaves the stored identity untouched. A response that is not a
-  /// discovery document makes it throw on every platform.
+  /// throws and leaves the stored identity untouched. A successful response
+  /// without the required discovery fields, such as a captive portal page, makes
+  /// it throw on every platform.
   static Future<OpenIdConnectClient> create({
     required String discoveryDocumentUrl,
     required String clientId,
@@ -212,7 +230,11 @@ class OpenIdConnectClient {
       return;
     }
 
-    await _clearIdentityIgnoringErrors();
+    // Null when the identity has already been dealt with; whatever is stored
+    // now is not ours to clear.
+    if (_identity != null) {
+      await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
+    }
     _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
   }
 
@@ -220,7 +242,8 @@ class OpenIdConnectClient {
   /// carry on without it.
   Future<bool> _discoverAtStartup() async {
     try {
-      await _verifyDiscoveryDocument(singleAttempt: true);
+      // The web cannot carry on without it, so allow for a brief failure there.
+      await _verifyDiscoveryDocument(maxAttempts: kIsWeb ? 3 : 1);
       return true;
     } on Exception catch (e, stackTrace) {
       // A pending web redirect login cannot be completed without it.
@@ -236,11 +259,19 @@ class OpenIdConnectClient {
 
   Future<void> _loadStoredIdentity() => _enqueueIdentityWrite(() async {
     final identity = await OpenIdIdentity.load(tenantId: tenantId);
-    if (identity == null) return;
+    if (identity == null) {
+      _identity = null;
+      return;
+    }
     var sessionId = await OpenIdIdentity._loadSessionId(tenantId);
     if (sessionId == null) {
-      // Stored by an earlier version of this package.
-      sessionId = _newSessionId();
+      // Stored by an earlier version of this package. Derived from the token so
+      // that everything loading it at the same time agrees on the id.
+      sessionId = base64Url.encode(
+        crypto.sha256
+            .convert(utf8.encode(identity.refreshToken ?? identity.accessToken))
+            .bytes,
+      );
       try {
         await OpenIdIdentity._saveSessionId(sessionId, tenantId);
       } on Exception catch (e, stackTrace) {
@@ -613,9 +644,9 @@ class OpenIdConnectClient {
       );
     } finally {
       if (shouldClearLocal && _sessionGeneration == generation) {
-        // After dispose() a newer client may have stored its own identity.
+        await _revokeTokenRefreshedElsewhere();
         didClearLocal = await _clearIdentityIgnoringErrors(
-          keepReplacedIdentity: true,
+          scope: _ClearScope.ownLogin,
         );
         if (didClearLocal) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
@@ -760,7 +791,7 @@ class OpenIdConnectClient {
     if (!webUseRefreshTokens) {
       //Web has a special case where it will use a hidden iframe. This just returns true because the iframe does it.
       //In this case we simply load from storage because the web implementation just stores the new values in storage for us.
-      _identity = await OpenIdIdentity.load(tenantId: tenantId);
+      await _loadStoredIdentity();
       return true;
     }
 
@@ -783,7 +814,7 @@ class OpenIdConnectClient {
       _inFlightRefreshToken = refreshToken;
 
       try {
-        await _verifyDiscoveryDocument(singleAttempt: true);
+        await _verifyDiscoveryDocument(maxAttempts: 1);
       } on ArgumentError catch (e) {
         // Not a discovery document, e.g. a captive portal page. Handle it as a
         // transient failure like any other unusable response.
@@ -812,19 +843,33 @@ class OpenIdConnectClient {
         return false;
       }
 
-      // After dispose() the rotated tokens must still be saved, because the old
-      // refresh token may be used up. Another client may have replaced the
-      // stored identity in the meantime; leave that one alone.
+      // Another client may have stored a newer login in the meantime; leave that
+      // one alone. After dispose() the rotated tokens must still be saved,
+      // because the old refresh token may be used up, but only over the tokens
+      // that were refreshed.
       final previousAccessToken = _identity?.accessToken;
-      await _completeLogin(
+      final saved = await _completeLogin(
         response,
         onlyIf: () async {
-          if (!_disposed) return true;
           final stored = await OpenIdIdentity.load(tenantId: tenantId);
-          return stored?.refreshToken == refreshToken &&
-              stored?.accessToken == previousAccessToken;
+          if (_disposed) {
+            return stored?.refreshToken == refreshToken &&
+                stored?.accessToken == previousAccessToken;
+          }
+          if (stored == null) return true;
+          final storedSessionId = await OpenIdIdentity._loadSessionId(tenantId);
+          return storedSessionId == null || storedSessionId == _sessionId;
         },
       );
+      if (!saved && _sessionGeneration == generation) {
+        // A disposed client keeps what it has, so that a logout still in flight
+        // can recognise its own login.
+        if (_disposed) return false;
+        _sessionGeneration++;
+        _identity = null;
+        if (!startup) _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
+        return false;
+      }
 
       if (_sessionGeneration != generation || _identity == null) {
         return false;
@@ -870,7 +915,7 @@ class OpenIdConnectClient {
           _transientStartupFailure = e;
           _scheduleRefreshRetry();
         } else if (expired) {
-          await _clearIdentityIgnoringErrors();
+          await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
         }
         return false;
       }
@@ -902,7 +947,7 @@ class OpenIdConnectClient {
         e,
         stackTrace,
       );
-      await _clearIdentityIgnoringErrors();
+      await _clearIdentityIgnoringErrors(scope: _ClearScope.ownTokens);
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn, message: e.toString()));
       return false;
     } finally {
@@ -972,12 +1017,44 @@ class OpenIdConnectClient {
     await _clearCurrentIdentity();
   }
 
-  /// Clears the identity from memory and storage.
-  ///
-  /// With [keepReplacedIdentity], as used by logout, storage is left alone when
-  /// it holds another login, and other clients holding this login drop it too.
+  /// When another client refreshed this login, its refresh token is not the one
+  /// that was just revoked, so revoke it as well. Best effort.
+  Future<void> _revokeTokenRefreshedElsewhere() async {
+    final current = _identity;
+    final sessionId = _sessionId;
+    if (current == null) return;
+    try {
+      final stored = await _enqueueIdentityWrite(() async {
+        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        final storedSessionId = await OpenIdIdentity._loadSessionId(tenantId);
+        return storedSessionId == sessionId ? stored : null;
+      });
+      final token = stored?.refreshToken;
+      if (token == null || token == current.refreshToken) return;
+      await _verifyDiscoveryDocument();
+      await OpenIdConnect.revokeToken(
+        request: RevokeTokenRequest(
+          clientId: clientId,
+          clientSecret: clientSecret,
+          configuration: configuration!,
+          token: token,
+          tokenType: TokenType.refreshToken,
+        ),
+      );
+    } on Object catch (e, stackTrace) {
+      logOpenIdConnectWarning(
+        'Could not revoke a token refreshed by another client',
+        e,
+        stackTrace,
+      );
+    }
+  }
+
+  /// Clears the identity from memory and, within [scope], from storage. Unless
+  /// only its own tokens are being cleared, other clients holding this login
+  /// drop it too.
   Future<bool> _clearCurrentIdentity({
-    bool keepReplacedIdentity = false,
+    _ClearScope scope = _ClearScope.everything,
   }) async {
     final cleared = _identity;
     final sessionId = _sessionId;
@@ -990,18 +1067,25 @@ class OpenIdConnectClient {
     }
     await _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation || _identity != null) return;
-      if (keepReplacedIdentity && cleared != null) {
+      if (scope != _ClearScope.everything) {
+        if (cleared == null) return;
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
         if (stored != null) {
           final storedSessionId = await OpenIdIdentity._loadSessionId(tenantId);
-          final ownIdentity = storedSessionId == null
+          final ownLogin = storedSessionId == null
               ? _sameSessionTokens(cleared, stored)
               : storedSessionId == sessionId;
-          if (!ownIdentity) return;
+          if (!ownLogin) return;
+          if (scope == _ClearScope.ownTokens &&
+              !_sameSessionTokens(cleared, stored)) {
+            return;
+          }
         }
       }
       await OpenIdIdentity.clear(tenantId: tenantId);
-      if (keepReplacedIdentity) _dropFromOtherClients(sessionId);
+      if (scope != _ClearScope.ownTokens && cleared != null) {
+        _dropFromOtherClients(sessionId);
+      }
     });
     return _sessionGeneration == generation && _identity == null;
   }
@@ -1037,12 +1121,10 @@ class OpenIdConnectClient {
   }
 
   Future<bool> _clearIdentityIgnoringErrors({
-    bool keepReplacedIdentity = false,
+    _ClearScope scope = _ClearScope.everything,
   }) async {
     try {
-      return await _clearCurrentIdentity(
-        keepReplacedIdentity: keepReplacedIdentity,
-      );
+      return await _clearCurrentIdentity(scope: scope);
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning(
         'Best-effort identity cleanup failed; discarding in-memory identity',
@@ -1059,7 +1141,9 @@ class OpenIdConnectClient {
     _eventStreamController.sink.add(evt);
   }
 
-  Future<void> _completeLogin(
+  /// Returns `false` when the identity was not saved because the session has
+  /// moved on or [onlyIf] refused.
+  Future<bool> _completeLogin(
     AuthorizationResponse response, {
     bool beginSession = false,
     Future<bool> Function()? onlyIf,
@@ -1074,11 +1158,12 @@ class OpenIdConnectClient {
         : _sessionId!;
     _sessionId = sessionId;
     _identity = identity;
-    await _enqueueIdentityWrite(() async {
-      if (_sessionGeneration != generation) return;
-      if (onlyIf != null && !await onlyIf()) return;
+    return _enqueueIdentityWrite(() async {
+      if (_sessionGeneration != generation) return false;
+      if (onlyIf != null && !await onlyIf()) return false;
       await identity.save(tenantId: tenantId);
       await OpenIdIdentity._saveSessionId(sessionId, tenantId);
+      return true;
     });
   }
 
@@ -1191,18 +1276,18 @@ class OpenIdConnectClient {
     }
   }
 
-  /// [singleAttempt] is for startup and refresh, which must not wait out the
-  /// HTTP retries: the client schedules its own.
-  Future<void> _verifyDiscoveryDocument({bool singleAttempt = false}) async {
+  /// Startup and refresh limit [maxAttempts] so as not to wait out the HTTP
+  /// retries: the client schedules its own.
+  Future<void> _verifyDiscoveryDocument({int? maxAttempts}) async {
     if (configuration != null) return;
 
-    configuration = await (singleAttempt
-        ? OpenIdConnect._getConfiguration(
+    configuration = await (maxAttempts == null
+        ? OpenIdConnect.getConfiguration(discoveryDocumentUrl)
+        : OpenIdConnect._getConfiguration(
             discoveryDocumentUrl,
-            maxAttempts: 1,
+            maxAttempts: maxAttempts,
             timeout: _discoveryTimeout,
-          )
-        : OpenIdConnect.getConfiguration(discoveryDocumentUrl));
+          ));
   }
 
   ///Gets the proper scopes and adds offline access if the user has it specified in the configuration for the client.
