@@ -2,28 +2,17 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'storage_queue.dart';
+
 /// How long a holder has to answer before it is taken to be gone.
 const _holderReplyTimeout = Duration(seconds: 5);
 
 const _retryInterval = Duration(milliseconds: 10);
 
-/// The last caller of this isolate to ask for each lock.
-final _queues = <String, Future<void>>{};
-
 /// Runs [action] while no one else in this process holds the lock [name].
 /// Callers in one isolate get it in the order they asked. Not reentrant.
-Future<T> withStorageLock<T>(String name, Future<T> Function() action) async {
-  final previous = _queues[name];
-  final gate = Completer<void>();
-  _queues[name] = gate.future;
-  try {
-    if (previous != null) await previous;
-    return await _withIsolateLock(name, action);
-  } finally {
-    if (identical(_queues[name], gate.future)) _queues.remove(name);
-    gate.complete();
-  }
-}
+Future<T> withStorageLock<T>(String name, Future<T> Function() action) =>
+    inCallOrder(name, () => _withIsolateLock(name, action));
 
 /// Runs [action] while no other isolate of this process holds the lock [name].
 ///

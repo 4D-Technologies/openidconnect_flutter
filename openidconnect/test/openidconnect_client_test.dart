@@ -1260,25 +1260,6 @@ void main() {
         expect(await second.refresh(), isTrue);
       });
 
-      test('a refresh does not undo a direct clear of the storage', () async {
-        final received = Completer<void>();
-        final release = Completer<void>();
-        tokenHandler = (request) async {
-          received.complete();
-          await release.future;
-          _writeRecoveredTokens(request);
-        };
-        final (:client, events: _) = await createClient();
-        final refresh = client.refresh();
-        await received.future;
-        await OpenIdIdentity.clear();
-        releaseRevoke.complete();
-        release.complete();
-
-        expect(await refresh, isFalse);
-        expect(await OpenIdIdentity.load(), isNull);
-      });
-
       test('clearIdentity by a client that had dropped the login still ends it',
           () async {
         final (client: first, events: _) = await createClient();

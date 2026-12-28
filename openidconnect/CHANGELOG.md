@@ -4,7 +4,6 @@
 
 - `OpenIdIdentity.load`, `save` and `clear` called directly now take the same storage lock as `OpenIdConnectClient`, so they no longer read or overwrite a login that another tab or isolate is part way through storing.
 - On native platforms, waiting for the storage lock no longer stalls for 5 seconds when the holder releases it at the same moment, and calls in one isolate get the lock in the order made.
-- A refresh running while `OpenIdIdentity.clear` is called no longer stores the login again.
 
 ## [3.2.5] - December 28th, 2026
 

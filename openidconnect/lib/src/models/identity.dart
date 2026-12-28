@@ -210,17 +210,9 @@ class OpenIdIdentity extends AuthorizationResponse {
         sessionId,
       );
 
-  /// Removes any persisted identity from secure storage. A refresh that is
-  /// running does not store the login again.
-  static Future<void> clear({String? tenantId}) => _locked(tenantId, () async {
-    try {
-      final sessionId = await _loadSessionId(tenantId);
-      if (sessionId != null) await _markEnded(sessionId, tenantId);
-    } on Exception catch (e, stackTrace) {
-      logOpenIdConnectWarning('Could not record the logout', e, stackTrace);
-    }
-    await _clear(tenantId: tenantId);
-  });
+  /// Removes any persisted identity from secure storage.
+  static Future<void> clear({String? tenantId}) =>
+      _locked(tenantId, () => _clear(tenantId: tenantId));
 
   static Future<void> _clear({String? tenantId}) async {
     await Future.wait([

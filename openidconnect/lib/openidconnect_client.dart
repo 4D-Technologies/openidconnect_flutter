@@ -61,10 +61,6 @@ class OpenIdConnectClient {
   /// waits for the result, which it then revokes itself.
   final _awaitedRefreshTokens = <String>{};
 
-  /// Storage access is queued per tenant and shared by every client, so that one
-  /// client cannot change an identity while another is comparing or writing it.
-  static final _storageQueues = <String, Future<void>>{};
-
   /// Clients that have not been disposed.
   static final _liveClients = <WeakReference<OpenIdConnectClient>>[];
 
@@ -1342,26 +1338,8 @@ class OpenIdConnectClient {
     return rotated;
   }
 
-  Future<T> _enqueueIdentityWrite<T>(Future<T> Function() write) {
-    final namespace = _storageNamespace;
-    final previous = _storageQueues[namespace];
-    final gate = Completer<void>();
-    _storageQueues[namespace] = gate.future;
-    return () async {
-      try {
-        if (previous != null) await previous;
-        return await withStorageLock(
-          'openidconnect-storage-$namespace',
-          write,
-        );
-      } finally {
-        if (identical(_storageQueues[namespace], gate.future)) {
-          _storageQueues.remove(namespace);
-        }
-        gate.complete();
-      }
-    }();
-  }
+  Future<T> _enqueueIdentityWrite<T>(Future<T> Function() write) =>
+      withStorageLock('openidconnect-storage-$_storageNamespace', write);
 
   bool _shouldClearIdentity(OpenIdIdentity snapshot) {
     final current = _identity;
