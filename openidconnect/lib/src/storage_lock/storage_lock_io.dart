@@ -1,0 +1,49 @@
+import 'dart:async';
+import 'dart:isolate';
+import 'dart:ui';
+
+/// How long a holder has to answer before it is taken to be gone.
+const _holderReplyTimeout = Duration(seconds: 5);
+
+const _retryInterval = Duration(milliseconds: 10);
+
+/// Runs [action] while no other isolate of this process holds the lock [name].
+///
+/// The holder registers a port under [name]. It answers pings on that port, so
+/// that a lock left behind by an isolate that was killed can be taken over.
+Future<T> withStorageLock<T>(String name, Future<T> Function() action) async {
+  final port = ReceivePort();
+  port.listen((message) {
+    if (message is SendPort) message.send(true);
+  });
+  try {
+    while (!IsolateNameServer.registerPortWithName(port.sendPort, name)) {
+      await _waitForHolder(name);
+    }
+    try {
+      return await action();
+    } finally {
+      IsolateNameServer.removePortNameMapping(name);
+    }
+  } finally {
+    port.close();
+  }
+}
+
+Future<void> _waitForHolder(String name) async {
+  final holder = IsolateNameServer.lookupPortByName(name);
+  if (holder == null) return;
+
+  final reply = ReceivePort();
+  try {
+    holder.send(reply.sendPort);
+    await reply.first.timeout(_holderReplyTimeout);
+    await Future<void>.delayed(_retryInterval);
+  } on TimeoutException {
+    if (IsolateNameServer.lookupPortByName(name) == holder) {
+      IsolateNameServer.removePortNameMapping(name);
+    }
+  } finally {
+    reply.close();
+  }
+}

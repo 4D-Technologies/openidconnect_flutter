@@ -1,5 +1,12 @@
 # Change Log
 
+## [3.2.5] - December 28th, 2026
+
+- Storage is now also locked across browser tabs (Web Locks API, secure contexts only) and across isolates. A logout or `clearIdentity()` is recorded in storage, so a refresh running in another tab or isolate cannot store that login again.
+- Token, device-authorization and revocation requests are abandoned after 30 seconds. A request that timed out is not sent again. `OpenIdConnect.tokenRequestTimeout` is the limit used, exposed for tests.
+- A refresh token that another client receives for a login that has since been logged out or cleared is revoked instead of only being discarded.
+- `clearIdentity()` and a failed login leave a newer login stored by another client in place.
+
 ## [3.2.4] - December 24th, 2026
 
 - Being offline no longer makes `create()` wait about 50 seconds. Startup and refresh request the discovery document once (up to three quick attempts at startup on the web), give up on a request after 15 seconds, and leave retrying to the client. `OpenIdConnect.getConfiguration` and the login and logout methods retry as before.

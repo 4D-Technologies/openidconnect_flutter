@@ -1135,6 +1135,115 @@ void main() {
         expect(second.identity, isNull);
       });
 
+      for (final ending in ['logout', 'clearIdentity']) {
+        test('$ending in another tab or isolate stops a refresh storing the '
+            'login again, and revokes its token', () async {
+          final revoked = <String>[];
+          revokeHandler = (request) async {
+            final body = await utf8.decoder.bind(request).join();
+            revoked.add(Uri.splitQueryString(body)['token']!);
+          };
+          final (:client, :events) = await createClient();
+          final tokenReceived = Completer<void>();
+          final releaseToken = Completer<void>();
+          tokenHandler = (request) async {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request);
+          };
+          final refresh = client.refresh();
+          await tokenReceived.future;
+          // What another tab leaves behind: the marker and an empty store, but
+          // nothing that reaches this client in memory.
+          storage['ENDED_SESSIONS'] = storage['SESSION_ID']!;
+          await OpenIdIdentity.clear();
+          releaseToken.complete();
+
+          expect(await refresh, isFalse);
+          await pumpEventQueue();
+          expect(client.identity, isNull);
+          expect(events.map((e) => e.type), [AuthEventTypes.NotLoggedIn]);
+          expect(await OpenIdIdentity.load(), isNull);
+          expect(revoked, ['recovered-refresh-token']);
+        });
+      }
+
+      test('a token received by another client during logout is revoked',
+          () async {
+        final revoked = <String>[];
+        revokeHandler = (request) async {
+          final body = await utf8.decoder.bind(request).join();
+          revoked.add(Uri.splitQueryString(body)['token']!);
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          tokenReceived.complete();
+          await releaseToken.future;
+          _writeRecoveredTokens(request);
+        };
+        final refresh = second.refresh();
+        await tokenReceived.future;
+        await first.logout();
+        releaseToken.complete();
+
+        expect(await refresh, isFalse);
+        expect(revoked, ['refresh-token', 'recovered-refresh-token']);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      for (final (name, act) in <(String, Future<void> Function(OpenIdConnectClient))>[
+        ('clearIdentity', (client) => client.clearIdentity()),
+        (
+          'a failed login',
+          (client) async {
+            tokenHandler = (request) {
+              request.response.statusCode = HttpStatus.badRequest;
+              request.response.write(jsonEncode({'error': 'invalid_grant'}));
+            };
+            await expectLater(
+              client.loginWithPassword(userName: 'a', password: 'b'),
+              throwsA(isA<AuthenticationException>()),
+            );
+          },
+        ),
+      ]) {
+        test('$name keeps a newer login another client stored', () async {
+          final (client: first, events: _) = await createClient();
+          final (client: second, events: _) = await createClient();
+          tokenHandler = (request) =>
+              _writeRecoveredTokens(request, refreshToken: 'newer');
+          await second.loginWithPassword(userName: 'a', password: 'b');
+
+          await act(first);
+
+          expect(first.identity, isNull);
+          expect(second.identity, isNotNull);
+          expect((await OpenIdIdentity.load())!.refreshToken, 'newer');
+        });
+      }
+
+      test('a refresh request that hangs is abandoned and keeps the identity',
+          () async {
+        OpenIdConnect.tokenRequestTimeout = const Duration(milliseconds: 200);
+        addTearDown(
+          () => OpenIdConnect.tokenRequestTimeout = const Duration(seconds: 30),
+        );
+        final release = Completer<void>();
+        addTearDown(release.complete);
+        tokenHandler = (request) => release.future;
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 1);
+        expect(client.identity, isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+
       test('clearIdentity stops another client storing the session again',
           () async {
         final (client: first, events: _) = await createClient();
