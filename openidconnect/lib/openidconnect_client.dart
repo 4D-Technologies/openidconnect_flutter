@@ -150,17 +150,23 @@ class OpenIdConnectClient {
 
   Future<void> _processStartup() async {
     if (redirectUrl != null && await _discoverAtStartup()) {
-      final response = await OpenIdConnect.processStartup(
-        clientId: clientId,
-        clientSecret: clientSecret,
-        configuration: configuration!,
-        redirectUrl: redirectUrl!,
-        scopes: scopes,
-        autoRefresh: autoRefresh,
-      );
-
-      if (response != null) {
-        await _exclusive(() => _completeLogin(response, beginSession: true));
+      // Only a pending redirect login waits for the lock.
+      final url = await OpenIdConnect._pendingStartupUrl();
+      if (url != null) {
+        await _exclusive(() async {
+          final response = await OpenIdConnect._completeStartup(
+            url,
+            clientId: clientId,
+            clientSecret: clientSecret,
+            configuration: configuration!,
+            redirectUrl: redirectUrl!,
+            scopes: scopes,
+            autoRefresh: autoRefresh,
+          );
+          if (response != null) {
+            await _completeLogin(response, beginSession: true);
+          }
+        });
       }
     }
 
@@ -255,6 +261,19 @@ class OpenIdConnectClient {
       ? OpenIdIdentity._exclusive(tenantId, operation)
       : operation();
 
+  /// A login still waiting its turn is given up if the client is disposed.
+  Future<OpenIdIdentity> _exclusiveLogin(
+    Future<OpenIdIdentity> Function() login,
+  ) {
+    final wasDisposed = _disposed;
+    return _exclusive(() {
+      if (_disposed && !wasDisposed) {
+        throw StateError('The client was disposed before the login started.');
+      }
+      return login();
+    });
+  }
+
   Future<void> _loadStoredIdentity() => _enqueueIdentityWrite(() async {
     final identity = await OpenIdIdentity._load(tenantId: tenantId);
     if (identity == null) {
@@ -341,7 +360,7 @@ class OpenIdConnectClient {
     required String password,
     Iterable<String>? prompts,
     Map<String, String>? additionalParameters,
-  }) => _exclusive(
+  }) => _exclusiveLogin(
     () => _loginWithPassword(
       userName: userName,
       password: password,
@@ -394,7 +413,7 @@ class OpenIdConnectClient {
 
   /// Logs in with the device authorization flow.
   Future<OpenIdIdentity> loginWithDeviceCode() =>
-      _exclusive(_loginWithDeviceCode);
+      _exclusiveLogin(_loginWithDeviceCode);
 
   Future<OpenIdIdentity> _loginWithDeviceCode() async {
     _cancelAutoRenewTimer();
@@ -437,7 +456,7 @@ class OpenIdConnectClient {
     bool useWebPopup = true,
     int popupWidth = 640,
     int popupHeight = 600,
-  }) => _exclusive(
+  }) => _exclusiveLogin(
     () => _loginInteractive(
       context: context,
       title: title,
@@ -496,7 +515,11 @@ class OpenIdConnectClient {
         request: request,
       );
 
-      if (response == null) throw StateError(ERROR_USER_CLOSED);
+      if (response == null) {
+        // Nothing changed, so a user already signed in keeps being refreshed.
+        if (autoRefresh && _identity != null) unawaited(_setupAutoRenew());
+        throw StateError(ERROR_USER_CLOSED);
+      }
 
       //Load the idToken here
       await _completeLogin(response, beginSession: true);
@@ -548,7 +571,8 @@ class OpenIdConnectClient {
     }
 
     final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
-    if (shouldClearLocal) {
+    // Not the timer of a login made since this one was asked to be logged out.
+    if (shouldClearLocal && sessionId == _sessionId) {
       _cancelAutoRenewTimer();
     }
 
@@ -634,7 +658,8 @@ class OpenIdConnectClient {
     }
 
     final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
-    if (shouldClearLocal) {
+    // Not the timer of a login made since this one was asked to be logged out.
+    if (shouldClearLocal && sessionId == _sessionId) {
       _cancelAutoRenewTimer();
     }
 
@@ -681,6 +706,9 @@ class OpenIdConnectClient {
             request: request,
           );
           await _revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
+          // The popup was closed or blocked, so the provider may still have a
+          // session.
+          if (response == null) throw StateError(ERROR_USER_CLOSED);
           return response;
         }
 
@@ -884,8 +912,14 @@ class OpenIdConnectClient {
   /// refresh token held here may already be used up.
   Future<void> _adoptStoredTokens() => _enqueueIdentityWrite(() async {
     if (_identity == null) return;
-    final stored = await OpenIdIdentity._load(tenantId: tenantId);
-    if (stored == null) return;
+    final stored = await OpenIdIdentity._load(
+      tenantId: tenantId,
+      clearIfUnreadable: false,
+    );
+    // Older tokens are left behind by a save that failed part way.
+    if (stored == null || !stored.expiresAt.isAfter(_identity!.expiresAt)) {
+      return;
+    }
     if (await OpenIdIdentity._loadSessionId(tenantId) != _sessionId) return;
     _identity = stored;
   });
@@ -1448,13 +1482,12 @@ class OpenIdConnectClient {
   Future<void> _verifyDiscoveryDocument({int? maxAttempts}) async {
     if (configuration != null) return;
 
-    configuration = await (maxAttempts == null
-        ? OpenIdConnect.getConfiguration(discoveryDocumentUrl)
-        : OpenIdConnect._getConfiguration(
-            discoveryDocumentUrl,
-            maxAttempts: maxAttempts,
-            timeout: _discoveryTimeout,
-          ));
+    // Always with a time limit: this runs while the operation lock is held.
+    configuration = await OpenIdConnect._getConfiguration(
+      discoveryDocumentUrl,
+      maxAttempts: maxAttempts ?? 8,
+      timeout: _discoveryTimeout,
+    );
   }
 
   ///Gets the proper scopes and adds offline access if the user has it specified in the configuration for the client.

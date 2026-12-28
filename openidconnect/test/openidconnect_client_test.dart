@@ -1607,6 +1607,70 @@ void main() {
         expect(sent, ['refresh-token', 'rt1']);
       });
 
+      test('logging out an old identity during a login keeps the new timer',
+          () async {
+        await _saveIdentity(
+          expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+        );
+        final (:client, events: _) = await createClient(autoRefresh: true);
+        final old = client.identity;
+        final answer = tokenHandler;
+        tokenHandler = (request) async {
+          sent.add('request');
+          if (sent.length == 1) {
+            firstSent.complete();
+            await release.future;
+          }
+          // About to expire two seconds from now.
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'access_token': 'access-${sent.length}',
+              'token_type': 'Bearer',
+              'expires_in': sent.length == 1 ? 62 : 3600,
+              'id_token': _testIdToken,
+              'refresh_token': 'rt${sent.length}',
+            }),
+          );
+        };
+        addTearDown(() => tokenHandler = answer);
+        final login = client.loginWithPassword(userName: 'a', password: 'b');
+        await firstSent.future;
+        final logout = client.logout(identity: old);
+        release.complete();
+        await Future.wait([login, logout]);
+
+        await until(() => client.identity?.accessToken == 'access-2');
+      });
+
+      test('a refresh does not go back to tokens a failed save left', () async {
+        final (:client, events: _) = await createClient();
+        release.complete();
+        writeFailureKey = 'REFRESH_TOKEN';
+        await client.refresh();
+        writeFailureKey = null;
+
+        expect(await client.refresh(), isTrue);
+        expect(sent, ['refresh-token', 'rt1']);
+      });
+
+      test('a login still waiting when the client is disposed is given up',
+          () async {
+        final (:client, events: _) = await createClient();
+        final refresh = client.refresh();
+        await firstSent.future;
+        final login = expectLater(
+          client.loginWithPassword(userName: 'a', password: 'b'),
+          throwsStateError,
+        );
+        client.dispose();
+        release.complete();
+
+        await refresh;
+        await login;
+        expect(sent, ['refresh-token']);
+      });
+
       test('logout waits for a refresh and revokes what it received', () async {
         final (:client, events: _) = await createClient();
         final refresh = client.refresh();

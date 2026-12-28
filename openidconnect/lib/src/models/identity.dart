@@ -66,7 +66,10 @@ class OpenIdIdentity extends AuthorizationResponse {
   static Future<OpenIdIdentity?> load({String? tenantId}) =>
       _locked(tenantId, () => _load(tenantId: tenantId));
 
-  static Future<OpenIdIdentity?> _load({String? tenantId}) async {
+  static Future<OpenIdIdentity?> _load({
+    String? tenantId,
+    bool clearIfUnreadable = true,
+  }) async {
     try {
       late String? accessToken;
       late String? refreshToken;
@@ -113,10 +116,11 @@ class OpenIdIdentity extends AuthorizationResponse {
         rethrow;
       }
       logOpenIdConnectWarning(
-        'Persisted identity could not be loaded; clearing stored credentials',
+        'Persisted identity could not be loaded',
         e,
         stackTrace,
       );
+      if (!clearIfUnreadable) return null;
       await _clear(tenantId: tenantId)
           .onError<Object>((Object error, StackTrace clearStackTrace) {
             logOpenIdConnectWarning(

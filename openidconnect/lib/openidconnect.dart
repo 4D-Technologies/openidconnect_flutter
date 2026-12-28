@@ -580,14 +580,39 @@ class OpenIdConnect {
     required OpenIdConfiguration configuration,
     bool autoRefresh = true,
   }) async {
+    final response = await _pendingStartupUrl();
+
+    if (response == null) return null;
+
+    return _completeStartup(
+      response,
+      clientId: clientId,
+      clientSecret: clientSecret,
+      redirectUrl: redirectUrl,
+      scopes: scopes,
+      configuration: configuration,
+      autoRefresh: autoRefresh,
+    );
+  }
+
+  /// The URL a web redirect login came back with, if one is waiting.
+  static Future<String?> _pendingStartupUrl() async {
     if (!kIsWeb) {
       return null; //TODO: Change this to not bypass if other platforms need these.
     }
 
-    final response = await _platform.processStartup();
+    return _platform.processStartup();
+  }
 
-    if (response == null) return null;
-
+  static Future<AuthorizationResponse?> _completeStartup(
+    String response, {
+    required String clientId,
+    String? clientSecret,
+    required String redirectUrl,
+    required Iterable<String> scopes,
+    required OpenIdConfiguration configuration,
+    bool autoRefresh = true,
+  }) async {
     final codeVerifier = await _OpenIdConnectSecureStorage.getString(
       CODE_VERIFIER_STORAGE_KEY,
     );
