@@ -888,6 +888,17 @@ void main() {
         await releaseRevoke.future;
       };
       tokenHandler = _writeRecoveredTokens;
+      // What a writer that does not take the lock would store.
+      final seeded = Map.of(storage);
+      await _saveIdentity(
+        accessToken: 'newer-access-token',
+        refreshToken: 'newer-refresh-token',
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      );
+      final newer = Map.of(storage);
+      storage
+        ..clear()
+        ..addAll(seeded);
       final (:client, events: _) = await createClient();
       final logout = client.logout();
       await revokeReceived.future;
@@ -901,11 +912,9 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
 
       client.dispose();
-      await _saveIdentity(
-        accessToken: 'newer-access-token',
-        refreshToken: 'newer-refresh-token',
-        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
-      );
+      storage
+        ..removeWhere((key, _) => key.endsWith('SESSION_ID'))
+        ..addAll(newer);
       gate.complete();
       await Future.wait([logout, refresh]);
 

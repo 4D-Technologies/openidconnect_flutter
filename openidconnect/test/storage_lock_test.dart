@@ -4,7 +4,9 @@ library;
 import 'dart:isolate';
 import 'dart:ui';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:openidconnect/openidconnect.dart';
 import 'package:openidconnect/src/storage_lock/storage_lock.dart';
 
 const _name = 'openidconnect-storage-test';
@@ -65,5 +67,31 @@ void main() {
       throwsStateError,
     );
     expect(await withStorageLock(_name, () async => 'ran'), 'ran');
+  });
+
+  test('public identity storage calls take the lock', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel(
+      'plugins.concerti.io/openidconnect_secure_storage',
+    );
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    var loaded = false;
+    var cleared = false;
+    late Future<void> load;
+    late Future<void> clear;
+    await withStorageLock('openidconnect-storage-tenant', () async {
+      load = OpenIdIdentity.load(tenantId: 'tenant').then((_) => loaded = true);
+      clear = OpenIdIdentity.clear(
+        tenantId: 'tenant',
+      ).then((_) => cleared = true);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(loaded, isFalse);
+      expect(cleared, isFalse);
+    });
+    await Future.wait([load, clear]);
   });
 }

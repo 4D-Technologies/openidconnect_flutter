@@ -258,7 +258,7 @@ class OpenIdConnectClient {
   }
 
   Future<void> _loadStoredIdentity() => _enqueueIdentityWrite(() async {
-    final identity = await OpenIdIdentity.load(tenantId: tenantId);
+    final identity = await OpenIdIdentity._load(tenantId: tenantId);
     if (identity == null) {
       _identity = null;
       return;
@@ -867,7 +867,7 @@ class OpenIdConnectClient {
       final saved = await _completeLogin(
         response,
         onlyIf: () async {
-          final stored = await OpenIdIdentity.load(tenantId: tenantId);
+          final stored = await OpenIdIdentity._load(tenantId: tenantId);
           if (_disposed) {
             return stored?.refreshToken == refreshToken &&
                 stored?.accessToken == previousAccessToken;
@@ -1063,7 +1063,7 @@ class OpenIdConnectClient {
 
         OpenIdIdentity? stored;
         try {
-          stored = await OpenIdIdentity.load(tenantId: tenantId);
+          stored = await OpenIdIdentity._load(tenantId: tenantId);
           if (stored != null) {
             final storedId = await OpenIdIdentity._loadSessionId(tenantId);
             final ownLogin = storedId == null
@@ -1085,7 +1085,7 @@ class OpenIdConnectClient {
             refreshedElsewhere = stored.refreshToken;
           }
         }
-        await OpenIdIdentity.clear(tenantId: tenantId);
+        await OpenIdIdentity._clear(tenantId: tenantId);
       });
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning(
@@ -1176,7 +1176,7 @@ class OpenIdConnectClient {
       if (_sessionGeneration != generation || _identity != null) return;
       if (onlyOwnTokens) {
         if (cleared == null) return;
-        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        final stored = await OpenIdIdentity._load(tenantId: tenantId);
         if (stored != null && !_sameSessionTokens(cleared, stored)) return;
       } else {
         final storedId = await _storedLoginId();
@@ -1189,7 +1189,7 @@ class OpenIdConnectClient {
         }
         if (anothers) return;
       }
-      await OpenIdIdentity.clear(tenantId: tenantId);
+      await OpenIdIdentity._clear(tenantId: tenantId);
     });
     return _sessionGeneration == generation && _identity == null;
   }
@@ -1220,7 +1220,7 @@ class OpenIdConnectClient {
   /// login stored or it cannot be told, in which case clearing goes ahead.
   Future<String?> _storedLoginId() async {
     try {
-      if (await OpenIdIdentity.load(tenantId: tenantId) == null) return null;
+      if (await OpenIdIdentity._load(tenantId: tenantId) == null) return null;
       return await OpenIdIdentity._loadSessionId(tenantId);
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning('Could not read the session id', e, stackTrace);
@@ -1285,7 +1285,7 @@ class OpenIdConnectClient {
         return false;
       }
       if (onlyIf != null && !await onlyIf()) return false;
-      await identity.save(tenantId: tenantId);
+      await identity._save(tenantId: tenantId);
       await OpenIdIdentity._saveSessionId(sessionId, tenantId);
       return true;
     });

@@ -1,5 +1,9 @@
 # Change Log
 
+## [3.2.6] - December 28th, 2026
+
+- `OpenIdIdentity.load`, `save` and `clear` called directly now take the same storage lock as `OpenIdConnectClient`, so they no longer read or overwrite a login that another tab or isolate is part way through storing.
+
 ## [3.2.5] - December 28th, 2026
 
 - Storage is now also locked across browser tabs (Web Locks API, secure contexts only) and across isolates. A logout or `clearIdentity()` is recorded in storage, so a refresh running in another tab or isolate cannot store that login again.

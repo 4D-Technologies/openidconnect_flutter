@@ -48,8 +48,17 @@ class OpenIdIdentity extends AuthorizationResponse {
     state: response.state,
   );
 
+  /// Held while the stored identity is read or written, so that other tabs and
+  /// isolates never see half of it. Not reentrant: code that holds it uses
+  /// [_load], [_save] and [_clear].
+  static Future<T> _locked<T>(String? tenantId, Future<T> Function() action) =>
+      withStorageLock('openidconnect-storage-${tenantId ?? ''}', action);
+
   /// Loads a previously persisted identity from secure storage.
-  static Future<OpenIdIdentity?> load({String? tenantId}) async {
+  static Future<OpenIdIdentity?> load({String? tenantId}) =>
+      _locked(tenantId, () => _load(tenantId: tenantId));
+
+  static Future<OpenIdIdentity?> _load({String? tenantId}) async {
     try {
       late String? accessToken;
       late String? refreshToken;
@@ -100,7 +109,7 @@ class OpenIdIdentity extends AuthorizationResponse {
         e,
         stackTrace,
       );
-      await clear(tenantId: tenantId)
+      await _clear(tenantId: tenantId)
           .onError<Object>((Object error, StackTrace clearStackTrace) {
             logOpenIdConnectWarning(
               'Failed to clear invalid persisted identity',
@@ -114,7 +123,10 @@ class OpenIdIdentity extends AuthorizationResponse {
   }
 
   /// Persists this identity to secure storage.
-  Future<void> save({String? tenantId}) async {
+  Future<void> save({String? tenantId}) =>
+      _locked(tenantId, () => _save(tenantId: tenantId));
+
+  Future<void> _save({String? tenantId}) async {
     await Future.wait([
       _OpenIdConnectSecureStorage.setString(
         _storageKey(_AUTHENTICATION_TOKEN_KEY, tenantId),
@@ -199,7 +211,10 @@ class OpenIdIdentity extends AuthorizationResponse {
       );
 
   /// Removes any persisted identity from secure storage.
-  static Future<void> clear({String? tenantId}) async {
+  static Future<void> clear({String? tenantId}) =>
+      _locked(tenantId, () => _clear(tenantId: tenantId));
+
+  static Future<void> _clear({String? tenantId}) async {
     await Future.wait([
       _OpenIdConnectSecureStorage.remove(
         _storageKey(_AUTHENTICATION_TOKEN_KEY, tenantId),
