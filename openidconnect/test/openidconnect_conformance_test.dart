@@ -917,11 +917,15 @@ void main() {
       final logoutFuture = client.logout();
       await revokeStarted.future;
 
-      await client.loginWithPassword(userName: 'alice', password: 'secret');
-      expect(client.identity?.refreshToken, 'new-refresh-token');
+      // Asked for while the logout runs, so it follows it.
+      final login = client.loginWithPassword(
+        userName: 'alice',
+        password: 'secret',
+      );
 
       allowRevokeToFinish.complete();
       final result = await logoutFuture;
+      await login;
 
       expect(result.status, LogoutStatus.success);
       expect(client.identity?.refreshToken, 'new-refresh-token');
