@@ -1643,6 +1643,33 @@ void main() {
         await until(() => client.identity?.accessToken == 'access-2');
       });
 
+      test('a newer token with a shorter lifetime is still taken up', () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        release.complete();
+        await first.refresh();
+        final answer = tokenHandler;
+        tokenHandler = (request) async {
+          final body = await utf8.decoder.bind(request).join();
+          sent.add(Uri.splitQueryString(body)['refresh_token']!);
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'access_token': 'short-lived',
+              'token_type': 'Bearer',
+              'expires_in': 600,
+              'id_token': _testIdToken,
+              'refresh_token': 'short-rt',
+            }),
+          );
+        };
+        await second.refresh();
+        tokenHandler = answer;
+        await first.refresh();
+
+        expect(sent, ['refresh-token', 'rt1', 'short-rt']);
+      });
+
       test('a refresh does not go back to tokens a failed save left', () async {
         final (:client, events: _) = await createClient();
         release.complete();

@@ -55,6 +55,10 @@ class OpenIdConnectClient {
   /// made by someone else and is not this client's to clear.
   final _ownSessionIds = <String>{};
 
+  /// Refresh tokens the provider has replaced. A failed save can leave one in
+  /// storage.
+  final _usedRefreshTokens = <String>{};
+
   /// Clients that have not been disposed.
   static final _liveClients = <WeakReference<OpenIdConnectClient>>[];
 
@@ -97,6 +101,10 @@ class OpenIdConnectClient {
   /// expired: the identity is kept and [AuthEventTypes.NotLoggedIn] is raised.
   /// The same happens when refreshing a token that is about to expire takes
   /// longer than 15 seconds.
+  ///
+  /// A refresh or a pending web redirect login made here waits its turn behind
+  /// any login, logout or refresh already running, including in other tabs, so
+  /// this method can take as long as those do.
   ///
   /// Startup and refresh do not wait out the retries for the discovery document
   /// (the web still makes up to three quick attempts at startup), so an offline
@@ -916,8 +924,12 @@ class OpenIdConnectClient {
       tenantId: tenantId,
       clearIfUnreadable: false,
     );
-    // Older tokens are left behind by a save that failed part way.
-    if (stored == null || !stored.expiresAt.isAfter(_identity!.expiresAt)) {
+    if (stored == null || _usedRefreshTokens.contains(stored.refreshToken)) {
+      return;
+    }
+    // With the same refresh token, only a later access token is newer.
+    if (stored.refreshToken == _identity!.refreshToken &&
+        !stored.expiresAt.isAfter(_identity!.expiresAt)) {
       return;
     }
     if (await OpenIdIdentity._loadSessionId(tenantId) != _sessionId) return;
@@ -975,6 +987,10 @@ class OpenIdConnectClient {
 
       final rotated = OpenIdIdentity.fromAuthorizationResponse(response);
       _rotatedFromRefreshToken = refreshToken;
+      if (rotated.refreshToken != null &&
+          rotated.refreshToken != refreshToken) {
+        _usedRefreshTokens.add(refreshToken);
+      }
       _rotatedTokensForRevocation = rotated;
       if (_sessionGeneration != generation) {
         await _revokeIfLoggedOut(rotated, refreshToken, sessionId);
