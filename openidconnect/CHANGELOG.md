@@ -2,6 +2,9 @@
 
 ## [3.2.6] - December 28th, 2026
 
+- `login*`, `logout*`, `revokeTokens`, `refresh`, `clearIdentity` and `OpenIdIdentity.clear` now share one lock per tenant. They run one at a time, in the order called, across clients, tabs (secure contexts) and isolates. A call therefore waits for one already running, including a login the user has not finished.
+- A refresh first takes up newer tokens another client stored for the same login.
+- Requires `openidconnect_web` 3.1.2, so that closing the web login popup releases the lock.
 - `OpenIdIdentity.load`, `save` and `clear` called directly now take the same storage lock as `OpenIdConnectClient`, so they no longer read or overwrite a login that another tab or isolate is part way through storing.
 - On native platforms, waiting for the storage lock no longer stalls for 5 seconds when the holder releases it at the same moment, and calls in one isolate get the lock in the order made.
 

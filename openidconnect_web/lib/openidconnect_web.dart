@@ -62,14 +62,29 @@ class OpenIdConnectWeb extends OpenIdConnectPlatform {
       options,
     );
 
-    final c = Completer<String>();
-    html.window.onMessage.first.then((event) {
-      final url = event.data.toString();
-      c.complete(url);
-      child?.close();
+    // Blocked by the browser.
+    if (child == null) return null;
+
+    final c = Completer<String?>();
+    final messages = html.window.onMessage.listen(null);
+    var seenClosed = false;
+    // Closing the popup sends no message. One more tick is allowed for a
+    // message that the callback page sent just before closing itself.
+    final watch = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!child.closed || c.isCompleted) return;
+      if (seenClosed) c.complete(null);
+      seenClosed = true;
+    });
+    messages.onData((event) {
+      if (c.isCompleted) return;
+      c.complete(event.data.toString());
+      child.close();
     });
 
-    return c.future;
+    return c.future.whenComplete(() {
+      watch.cancel();
+      messages.cancel();
+    });
   }
 
   @override

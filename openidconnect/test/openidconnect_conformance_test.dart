@@ -1121,11 +1121,13 @@ void main() {
         final snapshot = client.identity;
         final refreshFuture = client.refresh();
         await refreshStarted.future;
-        await client.clearIdentity();
+        // Queued behind the refresh, and ahead of the logout.
+        final cleared = client.clearIdentity();
         final logoutFuture = client.logout(identity: snapshot);
         allowRefreshToFinish.complete();
 
-        expect(await refreshFuture, isFalse);
+        expect(await refreshFuture, isTrue);
+        await cleared;
         final result = await logoutFuture;
 
         expect(result.status, LogoutStatus.success);
@@ -1271,11 +1273,13 @@ void main() {
         final snapshot = client.identity;
         final refreshFuture = client.refresh();
         await refreshStarted.future;
-        await client.clearIdentity();
+        // Queued behind the refresh, and ahead of the logout.
+        final cleared = client.clearIdentity();
         final firstLogout = client.logout(identity: snapshot);
         allowRefreshToFinish.complete();
 
-        expect(await refreshFuture, isFalse);
+        expect(await refreshFuture, isTrue);
+        await cleared;
         final firstResult = await firstLogout;
         expect(firstResult.status, LogoutStatus.remoteFailure);
         expect(revokedTokens, ['rotated-refresh-token']);

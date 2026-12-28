@@ -60,10 +60,7 @@ Future<void> _waitForHolder(String name) async {
         IsolateNameServer.removePortNameMapping(name);
         return;
       }
-      await Future.any([
-        answered.future,
-        Future<void>.delayed(_retryInterval),
-      ]);
+      await Future.any([answered.future, Future<void>.delayed(_retryInterval)]);
     }
     await Future<void>.delayed(_retryInterval);
   } finally {

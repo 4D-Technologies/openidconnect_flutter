@@ -557,9 +557,8 @@ class OpenIdConnect {
   static Future<void> logout({required LogoutRequest request}) async {
     if (request.configuration.endSessionEndpoint == null) return;
 
-    final url = Uri.parse(
-      request.configuration.endSessionEndpoint!,
-    ).replace(queryParameters: request.toMap());
+    final url = Uri.parse(request.configuration.endSessionEndpoint!)
+        .replace(queryParameters: request.toMap());
 
     try {
       await httpRetry(() => http.get(url));

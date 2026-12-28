@@ -54,6 +54,14 @@ class OpenIdIdentity extends AuthorizationResponse {
   static Future<T> _locked<T>(String? tenantId, Future<T> Function() action) =>
       withStorageLock('openidconnect-storage-${tenantId ?? ''}', action);
 
+  /// Held for the whole of every login, logout, refresh and clear, so that
+  /// they run one at a time, in the order asked for, across clients, tabs and
+  /// isolates. Not reentrant.
+  static Future<T> _exclusive<T>(
+    String? tenantId,
+    Future<T> Function() operation,
+  ) => withStorageLock('openidconnect-operation-${tenantId ?? ''}', operation);
+
   /// Loads a previously persisted identity from secure storage.
   static Future<OpenIdIdentity?> load({String? tenantId}) =>
       _locked(tenantId, () => _load(tenantId: tenantId));
@@ -210,9 +218,12 @@ class OpenIdIdentity extends AuthorizationResponse {
         sessionId,
       );
 
-  /// Removes any persisted identity from secure storage.
-  static Future<void> clear({String? tenantId}) =>
-      _locked(tenantId, () => _clear(tenantId: tenantId));
+  /// Removes any persisted identity from secure storage, after any login,
+  /// logout or refresh already asked for has finished.
+  static Future<void> clear({String? tenantId}) => _exclusive(
+    tenantId,
+    () => _locked(tenantId, () => _clear(tenantId: tenantId)),
+  );
 
   static Future<void> _clear({String? tenantId}) async {
     await Future.wait([
