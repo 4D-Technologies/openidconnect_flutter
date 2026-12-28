@@ -4,7 +4,7 @@
 
 - Storage is now also locked across browser tabs (Web Locks API, secure contexts only) and across isolates. A logout or `clearIdentity()` is recorded in storage, so a refresh running in another tab or isolate cannot store that login again.
 - Token, device-authorization and revocation requests are abandoned after 30 seconds. A request that timed out is not sent again. `OpenIdConnect.tokenRequestTimeout` is the limit used, exposed for tests.
-- A refresh token that another client receives for a login that has since been logged out or cleared is revoked instead of only being discarded.
+- A refresh token that arrives for a login that has since been logged out or cleared is revoked instead of only being discarded.
 - `clearIdentity()` and a failed login leave a newer login stored by another client in place.
 
 ## [3.2.4] - December 24th, 2026

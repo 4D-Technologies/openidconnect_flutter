@@ -57,10 +57,9 @@ class OpenIdConnectClient {
   /// made by someone else and is not this client's to clear.
   final _ownSessionIds = <String>{};
 
-  /// Logins this client logged out or cleared itself, and refresh tokens its
-  /// logout stopped waiting for.
-  final _endedHere = <String>{};
-  final _abandonedRefreshTokens = <String>{};
+  /// Refresh tokens being redeemed while a logout or revocation of this client
+  /// waits for the result, which it then revokes itself.
+  final _awaitedRefreshTokens = <String>{};
 
   /// Storage access is queued per tenant and shared by every client, so that one
   /// client cannot change an identity while another is comparing or writing it.
@@ -1100,7 +1099,6 @@ class OpenIdConnectClient {
   /// Records the logout in storage, where other tabs and isolates see it.
   Future<void> _markEnded(String? sessionId) async {
     if (sessionId == null) return;
-    _endedHere.add(sessionId);
     try {
       await OpenIdIdentity._markEnded(sessionId, tenantId);
     } on Exception catch (e, stackTrace) {
@@ -1117,12 +1115,8 @@ class OpenIdConnectClient {
   ) async {
     final token = refreshed.refreshToken;
     if (sessionId == null || token == null || token == usedToken) return;
-    // This client's own logout revokes the refreshed token itself, unless it
-    // stopped waiting for it.
-    if (_endedHere.contains(sessionId) &&
-        !_abandonedRefreshTokens.contains(usedToken)) {
-      return;
-    }
+    // A logout waiting for this refresh revokes the token and reports failures.
+    if (_awaitedRefreshTokens.contains(usedToken)) return;
     try {
       final ended = await _enqueueIdentityWrite(
         () => OpenIdIdentity._isEnded(sessionId, tenantId),
@@ -1184,16 +1178,17 @@ class OpenIdConnectClient {
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
         if (stored != null && !_sameSessionTokens(cleared, stored)) return;
       } else {
-        if (cleared != null) await _markEnded(sessionId);
-        if (await _isStoredByAnotherClient()) {
-          if (cleared != null) _dropFromOtherClients(sessionId);
-          return;
+        final storedId = await _storedLoginId();
+        final anothers =
+            storedId != null && !_ownSessionIds.contains(storedId);
+        // The login is logged out even if this client had already dropped it.
+        for (final id in {sessionId, if (!anothers) storedId}) {
+          await _markEnded(id);
+          _dropFromOtherClients(id);
         }
+        if (anothers) return;
       }
       await OpenIdIdentity.clear(tenantId: tenantId);
-      if (!onlyOwnTokens && cleared != null) {
-        _dropFromOtherClients(sessionId);
-      }
     });
     return _sessionGeneration == generation && _identity == null;
   }
@@ -1220,14 +1215,15 @@ class OpenIdConnectClient {
 
   String get _storageNamespace => tenantId ?? '';
 
-  Future<bool> _isStoredByAnotherClient() async {
+  /// The session id of the stored login, or null when there is no complete
+  /// login stored or it cannot be told, in which case clearing goes ahead.
+  Future<String?> _storedLoginId() async {
     try {
-      final storedId = await OpenIdIdentity._loadSessionId(tenantId);
-      return storedId != null && !_ownSessionIds.contains(storedId);
+      if (await OpenIdIdentity.load(tenantId: tenantId) == null) return null;
+      return await OpenIdIdentity._loadSessionId(tenantId);
     } on Exception catch (e, stackTrace) {
-      // Unable to tell: clearing was asked for.
       logOpenIdConnectWarning('Could not read the session id', e, stackTrace);
-      return false;
+      return null;
     }
   }
 
@@ -1322,13 +1318,17 @@ class OpenIdConnectClient {
     final refreshToken = snapshot.refreshToken;
     if (refreshToken == null || refreshToken.isEmpty) return;
     final deadline = DateTime.now().add(const Duration(seconds: 15));
+    if (_refreshing && _inFlightRefreshToken == refreshToken) {
+      _awaitedRefreshTokens.add(refreshToken);
+    }
     while (_refreshing &&
         _inFlightRefreshToken == refreshToken &&
         DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
+    // Gave up: the refresh has to revoke what it receives.
     if (_refreshing && _inFlightRefreshToken == refreshToken) {
-      _abandonedRefreshTokens.add(refreshToken);
+      _awaitedRefreshTokens.remove(refreshToken);
     }
   }
 

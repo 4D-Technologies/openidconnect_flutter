@@ -44,6 +44,21 @@ void main() {
     expect(IsolateNameServer.lookupPortByName(_name), isNull);
   });
 
+  test('does not release a lock another holder took over', () async {
+    final other = ReceivePort();
+    addTearDown(() {
+      IsolateNameServer.removePortNameMapping(_name);
+      other.close();
+    });
+
+    await withStorageLock(_name, () async {
+      IsolateNameServer.removePortNameMapping(_name);
+      IsolateNameServer.registerPortWithName(other.sendPort, _name);
+    });
+
+    expect(IsolateNameServer.lookupPortByName(_name), other.sendPort);
+  });
+
   test('releases the lock when the action throws', () async {
     await expectLater(
       withStorageLock(_name, () async => throw StateError('failed')),

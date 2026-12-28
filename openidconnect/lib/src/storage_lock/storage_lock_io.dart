@@ -23,7 +23,10 @@ Future<T> withStorageLock<T>(String name, Future<T> Function() action) async {
     try {
       return await action();
     } finally {
-      IsolateNameServer.removePortNameMapping(name);
+      // Another isolate may have taken over if this one stopped answering.
+      if (IsolateNameServer.lookupPortByName(name) == port.sendPort) {
+        IsolateNameServer.removePortNameMapping(name);
+      }
     }
   } finally {
     port.close();
