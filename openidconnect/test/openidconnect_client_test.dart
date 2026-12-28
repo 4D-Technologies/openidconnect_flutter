@@ -1135,6 +1135,224 @@ void main() {
         expect(second.identity, isNull);
       });
 
+      for (final ending in ['logout', 'clearIdentity']) {
+        test('$ending in another tab or isolate stops a refresh storing the '
+            'login again, and revokes its token', () async {
+          final revoked = <String>[];
+          revokeHandler = (request) async {
+            final body = await utf8.decoder.bind(request).join();
+            revoked.add(Uri.splitQueryString(body)['token']!);
+          };
+          final (:client, :events) = await createClient();
+          final tokenReceived = Completer<void>();
+          final releaseToken = Completer<void>();
+          tokenHandler = (request) async {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request);
+          };
+          final refresh = client.refresh();
+          await tokenReceived.future;
+          // What another tab leaves behind: the marker and an empty store, but
+          // nothing that reaches this client in memory.
+          storage['ENDED_SESSIONS'] = storage['SESSION_ID']!;
+          await OpenIdIdentity.clear();
+          releaseToken.complete();
+
+          expect(await refresh, isFalse);
+          await pumpEventQueue();
+          expect(client.identity, isNull);
+          expect(events.map((e) => e.type), [AuthEventTypes.NotLoggedIn]);
+          expect(await OpenIdIdentity.load(), isNull);
+          expect(revoked, ['recovered-refresh-token']);
+        });
+      }
+
+      test('a token received by another client during logout is revoked',
+          () async {
+        final revoked = <String>[];
+        revokeHandler = (request) async {
+          final body = await utf8.decoder.bind(request).join();
+          revoked.add(Uri.splitQueryString(body)['token']!);
+        };
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          tokenReceived.complete();
+          await releaseToken.future;
+          _writeRecoveredTokens(request);
+        };
+        final refresh = second.refresh();
+        await tokenReceived.future;
+        await first.logout();
+        releaseToken.complete();
+
+        expect(await refresh, isFalse);
+        expect(revoked, ['refresh-token', 'recovered-refresh-token']);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      for (final (name, act) in <(String, Future<void> Function(OpenIdConnectClient))>[
+        ('clearIdentity', (client) => client.clearIdentity()),
+        (
+          'a failed login',
+          (client) async {
+            tokenHandler = (request) {
+              request.response.statusCode = HttpStatus.badRequest;
+              request.response.write(jsonEncode({'error': 'invalid_grant'}));
+            };
+            await expectLater(
+              client.loginWithPassword(userName: 'a', password: 'b'),
+              throwsA(isA<AuthenticationException>()),
+            );
+          },
+        ),
+      ]) {
+        test('$name keeps a newer login another client stored', () async {
+          final (client: first, events: _) = await createClient();
+          final (client: second, events: _) = await createClient();
+          tokenHandler = (request) =>
+              _writeRecoveredTokens(request, refreshToken: 'newer');
+          await second.loginWithPassword(userName: 'a', password: 'b');
+
+          await act(first);
+
+          expect(first.identity, isNull);
+          expect(second.identity, isNotNull);
+          expect((await OpenIdIdentity.load())!.refreshToken, 'newer');
+        });
+      }
+
+      test('a failed login by a client that dropped a shared login keeps it',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        tokenHandler = (request) =>
+            _writeRecoveredTokens(request, refreshToken: 'newer');
+        expect(await second.refresh(), isTrue);
+
+        tokenHandler = (request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        expect(await first.refresh(), isFalse);
+        expect(first.identity, isNull);
+        await expectLater(
+          first.loginWithPassword(userName: 'a', password: 'b'),
+          throwsA(isA<AuthenticationException>()),
+        );
+
+        expect(second.identity, isNotNull);
+        expect((await OpenIdIdentity.load())!.refreshToken, 'newer');
+        tokenHandler = (request) =>
+            _writeRecoveredTokens(request, refreshToken: 'newest');
+        expect(await second.refresh(), isTrue);
+      });
+
+      test('clearIdentity by a client that had dropped the login still ends it',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        await second.refresh();
+        final tokenReceived = Completer<void>();
+        final releaseToken = Completer<void>();
+        tokenHandler = (request) async {
+          final body = await utf8.decoder.bind(request).join();
+          if (body.contains('recovered')) {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request, refreshToken: 'rt2');
+          } else {
+            request.response.statusCode = HttpStatus.badRequest;
+            request.response.write(jsonEncode({'error': 'invalid_grant'}));
+          }
+        };
+        final refresh = second.refresh();
+        await tokenReceived.future;
+        expect(await first.refresh(), isFalse);
+        expect(await OpenIdIdentity.load(), isNotNull);
+
+        releaseRevoke.complete();
+        await first.clearIdentity();
+        releaseToken.complete();
+
+        expect(await refresh, isFalse);
+        expect(second.identity, isNull);
+        expect(await OpenIdIdentity.load(), isNull);
+      });
+
+      for (final ending in ['clearIdentity', 'logout']) {
+        test('a token from a refresh overlapping the client\'s own $ending is '
+            'revoked', () async {
+          final revoked = <String>[];
+          revokeHandler = (request) async {
+            final body = await utf8.decoder.bind(request).join();
+            revoked.add(Uri.splitQueryString(body)['token']!);
+            if (!revokeReceived.isCompleted) revokeReceived.complete();
+            await releaseRevoke.future;
+          };
+          final (:client, events: _) = await createClient();
+          final tokenReceived = Completer<void>();
+          final releaseToken = Completer<void>();
+          tokenHandler = (request) async {
+            tokenReceived.complete();
+            await releaseToken.future;
+            _writeRecoveredTokens(request);
+          };
+          Future<bool> refresh;
+          if (ending == 'logout') {
+            // Started while the logout is already revoking.
+            final logout = client.logout();
+            await revokeReceived.future;
+            refresh = client.refresh();
+            await tokenReceived.future;
+            releaseRevoke.complete();
+            await logout;
+          } else {
+            releaseRevoke.complete();
+            refresh = client.refresh();
+            await tokenReceived.future;
+            await client.clearIdentity();
+          }
+          releaseToken.complete();
+
+          expect(await refresh, isFalse);
+          expect(revoked, contains('recovered-refresh-token'));
+        });
+      }
+
+      test('clearIdentity removes a partly stored login', () async {
+        final (client: first, events: _) = await createClient();
+        storage['SESSION_ID'] = 'unknown';
+        storage.remove('ID_TOKEN');
+
+        await first.clearIdentity();
+
+        expect(storage['REFRESH_TOKEN'], isNull);
+        expect(storage['ACCESS_TOKEN'], isNull);
+      });
+
+      test('a refresh request that hangs is abandoned and keeps the identity',
+          () async {
+        OpenIdConnect.tokenRequestTimeout = const Duration(milliseconds: 200);
+        addTearDown(
+          () => OpenIdConnect.tokenRequestTimeout = const Duration(seconds: 30),
+        );
+        final release = Completer<void>();
+        addTearDown(release.complete);
+        tokenHandler = (request) => release.future;
+        final (:client, :events) = await createClient();
+
+        expect(await client.refresh(), isFalse);
+        await pumpEventQueue();
+
+        expect(refreshAttempts, 1);
+        expect(client.identity, isNotNull);
+        expect(events.map((e) => e.type), [AuthEventTypes.Error]);
+      });
+
       test('clearIdentity stops another client storing the session again',
           () async {
         final (client: first, events: _) = await createClient();

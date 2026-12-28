@@ -13,6 +13,8 @@ import 'package:flutter/foundation.dart';
 import 'package:retry/retry.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'src/storage_lock/storage_lock.dart';
+
 export 'package:openidconnect_platform_interface/openidconnect_platform_interface.dart'
     show openIdConnectLogger, logOpenIdConnectError, logOpenIdConnectWarning;
 
@@ -103,6 +105,22 @@ class OpenIdConnect {
     await _OpenIdConnectSecureStorage.initialize(encryptionKey);
   }
 
+  /// How long a request for, or revocation of, tokens may take before it is
+  /// abandoned.
+  @visibleForTesting
+  static Duration tokenRequestTimeout = const Duration(seconds: 30);
+
+  /// [httpRetry] with a time limit on each attempt. A request that timed out is
+  /// not sent again: the provider may already have acted on it.
+  static Future<Map<String, dynamic>?> _tokenRequest(
+    Future<http.Response> Function() send, {
+    int maxAttempts = 8,
+  }) => httpRetry(
+    () => send().timeout(tokenRequestTimeout),
+    maxAttempts: maxAttempts,
+    retryIf: (e) => e is IOException,
+  );
+
   /// Downloads and parses the OpenID Provider discovery document.
   ///
   /// Throws an [ArgumentError] when the document cannot be retrieved or when it
@@ -159,7 +177,7 @@ class OpenIdConnect {
   static Future<AuthorizationResponse> authorizePassword({
     required PasswordAuthorizationRequest request,
   }) async {
-    final response = await httpRetry(
+    final response = await _tokenRequest(
       () => http.post(
         Uri.parse(request.configuration.tokenEndpoint),
         body: request.toMap(),
@@ -329,7 +347,7 @@ class OpenIdConnect {
       if (request.clientSecret != null) "client_secret": request.clientSecret!,
     };
 
-    final response = await httpRetry(
+    final response = await _tokenRequest(
       () =>
           http.post(Uri.parse(request.configuration.tokenEndpoint), body: body),
     );
@@ -343,7 +361,7 @@ class OpenIdConnect {
   static Future<AuthorizationResponse> authorizeDevice({
     required DeviceAuthorizationRequest request,
   }) async {
-    var response = await httpRetry(
+    var response = await _tokenRequest(
       () => http.post(
         Uri.parse(request.configuration.deviceAuthorizationEndpoint!),
         body: request.toMap(),
@@ -376,7 +394,17 @@ class OpenIdConnect {
     while (true) {
       await Future<void>.delayed(Duration(seconds: pollingInterval));
 
-      final pollingResponse = await http.post(pollingUri, body: pollingBody);
+      final http.Response pollingResponse;
+      try {
+        pollingResponse = await http
+            .post(pollingUri, body: pollingBody)
+            .timeout(tokenRequestTimeout);
+      } on TimeoutException {
+        if (DateTime.now().isAfter(codeResponse.expiresAt)) {
+          throw AuthenticationException(ERROR_USER_CLOSED);
+        }
+        continue;
+      }
 
       final json = jsonDecode(pollingResponse.body) as Map<String, dynamic>;
 
@@ -409,7 +437,7 @@ class OpenIdConnect {
   static Future<DeviceCodeResponse> authorizeDeviceGetDeviceCodeResponse({
     required DeviceAuthorizationRequest request,
   }) async {
-    var response = await httpRetry(
+    var response = await _tokenRequest(
       () => http.post(
         Uri.parse(request.configuration.deviceAuthorizationEndpoint!),
         body: request.toMap(),
@@ -461,7 +489,17 @@ class OpenIdConnect {
     while (true) {
       await Future<void>.delayed(Duration(seconds: pollingInterval));
 
-      final pollingResponse = await http.post(pollingUri, body: pollingBody);
+      final http.Response pollingResponse;
+      try {
+        pollingResponse = await http
+            .post(pollingUri, body: pollingBody)
+            .timeout(tokenRequestTimeout);
+      } on TimeoutException {
+        if (DateTime.now().isAfter(codeResponse.expiresAt)) {
+          throw AuthenticationException(ERROR_USER_CLOSED);
+        }
+        continue;
+      }
 
       final json = jsonDecode(pollingResponse.body) as Map<String, dynamic>;
 
@@ -498,7 +536,7 @@ class OpenIdConnect {
   static Future<AuthorizationResponse> refreshToken({
     required RefreshRequest request,
   }) async {
-    final response = await httpRetry(
+    final response = await _tokenRequest(
       () => http.post(
         Uri.parse(request.configuration.tokenEndpoint),
         body: request.toMap(),
@@ -613,7 +651,7 @@ class OpenIdConnect {
     }
 
     try {
-      await httpRetry(
+      await _tokenRequest(
         () => http.post(
           uri,
           body: request.toMap(useBasicAuth: useBasicAuth),

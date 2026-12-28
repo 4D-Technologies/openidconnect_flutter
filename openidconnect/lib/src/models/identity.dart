@@ -10,6 +10,10 @@ class OpenIdIdentity extends AuthorizationResponse {
   static const String _EXPIRES_ON_KEY = "EXPIRES_ON";
   static const String _STATE_KEY = "STATE";
   static const String _SESSION_ID_KEY = "SESSION_ID";
+  static const String _ENDED_SESSIONS_KEY = "ENDED_SESSIONS";
+
+  /// How many logged out session ids are remembered.
+  static const int _endedSessionsKept = 20;
 
   late Map<String, dynamic> claims;
   late String sub;
@@ -158,6 +162,33 @@ class OpenIdIdentity extends AuthorizationResponse {
   /// Identifies one login across token refreshes.
   static Future<String?> _loadSessionId(String? tenantId) =>
       _OpenIdConnectSecureStorage.getString(
+        _storageKey(_SESSION_ID_KEY, tenantId),
+      );
+
+  static Future<List<String>> _loadEndedSessions(String? tenantId) async {
+    final value = await _OpenIdConnectSecureStorage.getString(
+      _storageKey(_ENDED_SESSIONS_KEY, tenantId),
+    );
+    return value == null ? <String>[] : value.split('\n');
+  }
+
+  /// Whether this login was logged out, possibly by another tab or isolate.
+  static Future<bool> _isEnded(String sessionId, String? tenantId) async =>
+      (await _loadEndedSessions(tenantId)).contains(sessionId);
+
+  static Future<void> _markEnded(String sessionId, String? tenantId) async {
+    final ended = await _loadEndedSessions(tenantId);
+    if (ended.contains(sessionId)) return;
+    ended.add(sessionId);
+    if (ended.length > _endedSessionsKept) ended.removeAt(0);
+    await _OpenIdConnectSecureStorage.setString(
+      _storageKey(_ENDED_SESSIONS_KEY, tenantId),
+      ended.join('\n'),
+    );
+  }
+
+  static Future<void> _removeSessionId(String? tenantId) =>
+      _OpenIdConnectSecureStorage.remove(
         _storageKey(_SESSION_ID_KEY, tenantId),
       );
 

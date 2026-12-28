@@ -45,7 +45,21 @@ class OpenIdConnectClient {
 
   /// Identifies the login [_identity] belongs to. It is stored with the
   /// identity and does not change when the tokens are refreshed.
-  String? _sessionId;
+  String? get _sessionId => _currentSessionId;
+  set _sessionId(String? value) {
+    _currentSessionId = value;
+    if (value != null) _ownSessionIds.add(value);
+  }
+
+  String? _currentSessionId;
+
+  /// Every login this client has held. Any other login found in storage was
+  /// made by someone else and is not this client's to clear.
+  final _ownSessionIds = <String>{};
+
+  /// Refresh tokens being redeemed while a logout or revocation of this client
+  /// waits for the result, which it then revokes itself.
+  final _awaitedRefreshTokens = <String>{};
 
   /// Storage access is queued per tenant and shared by every client, so that one
   /// client cannot change an identity while another is comparing or writing it.
@@ -650,7 +664,7 @@ class OpenIdConnectClient {
         if (didClearLocal && _identity == null) {
           _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
         }
-        await _revokeTokenRefreshedElsewhere(refreshedElsewhere);
+        await _revokeQuietly(refreshedElsewhere);
       }
     }
 
@@ -801,6 +815,7 @@ class OpenIdConnectClient {
     if (_disposed) return false;
 
     final generation = _sessionGeneration;
+    final sessionId = _sessionId;
     var refreshTokenSent = false;
     try {
       _refreshing = true;
@@ -840,6 +855,7 @@ class OpenIdConnectClient {
       _rotatedFromRefreshToken = refreshToken;
       _rotatedTokensForRevocation = rotated;
       if (_sessionGeneration != generation) {
+        await _revokeIfLoggedOut(rotated, refreshToken, sessionId);
         return false;
       }
 
@@ -864,14 +880,17 @@ class OpenIdConnectClient {
       if (!saved && _sessionGeneration == generation) {
         // A disposed client keeps what it has, so that a logout still in flight
         // can recognise its own login.
-        if (_disposed) return false;
-        _sessionGeneration++;
-        _identity = null;
-        if (!startup) _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
+        if (!_disposed) {
+          _sessionGeneration++;
+          _identity = null;
+          if (!startup) _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn));
+        }
+        await _revokeIfLoggedOut(rotated, refreshToken, sessionId);
         return false;
       }
 
       if (_sessionGeneration != generation || _identity == null) {
+        await _revokeIfLoggedOut(rotated, refreshToken, sessionId);
         return false;
       }
 
@@ -951,6 +970,7 @@ class OpenIdConnectClient {
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn, message: e.toString()));
       return false;
     } finally {
+      _awaitedRefreshTokens.remove(_inFlightRefreshToken);
       _inFlightRefreshToken = null;
       _refreshing = false;
     }
@@ -1009,7 +1029,8 @@ class OpenIdConnectClient {
     _autoRenewTimer = Timer(delay, () => _refresh(retry: true));
   }
 
-  /// Clears the persisted identity from storage and memory.
+  /// Clears the persisted identity from storage and memory. A newer login that
+  /// another client stored is left alone.
   ///
   /// Increments the session generation so an in-flight [logout] for the
   /// previous identity will not clear a later login.
@@ -1038,6 +1059,7 @@ class OpenIdConnectClient {
           cleared = true;
         }
         _dropFromOtherClients(sessionId);
+        await _markEnded(sessionId);
 
         OpenIdIdentity? stored;
         try {
@@ -1075,9 +1097,42 @@ class OpenIdConnectClient {
     return (cleared: cleared, refreshedElsewhere: refreshedElsewhere);
   }
 
-  /// When another client refreshed a logged out login, its refresh token is not
-  /// the one that was just revoked, so revoke it as well. Best effort.
-  Future<void> _revokeTokenRefreshedElsewhere(String? token) async {
+  /// Records the logout in storage, where other tabs and isolates see it.
+  Future<void> _markEnded(String? sessionId) async {
+    if (sessionId == null) return;
+    try {
+      await OpenIdIdentity._markEnded(sessionId, tenantId);
+    } on Exception catch (e, stackTrace) {
+      logOpenIdConnectWarning('Could not record the logout', e, stackTrace);
+    }
+  }
+
+  /// Revokes a refresh token that arrived after its login was logged out,
+  /// instead of just discarding it.
+  Future<void> _revokeIfLoggedOut(
+    OpenIdIdentity refreshed,
+    String usedToken,
+    String? sessionId,
+  ) async {
+    final token = refreshed.refreshToken;
+    if (sessionId == null || token == null || token == usedToken) return;
+    // A logout waiting for this refresh revokes the token and reports failures.
+    if (_awaitedRefreshTokens.contains(usedToken)) return;
+    try {
+      final ended = await _enqueueIdentityWrite(
+        () => OpenIdIdentity._isEnded(sessionId, tenantId),
+      );
+      if (!ended) return;
+    } on Exception catch (e, stackTrace) {
+      logOpenIdConnectWarning('Could not check for a logout', e, stackTrace);
+      return;
+    }
+    await _revokeQuietly(token);
+  }
+
+  /// Revokes a refresh token of a logged out login. Best effort. A token
+  /// another client refreshed is not the one the logout revoked.
+  Future<void> _revokeQuietly(String? token) async {
     // Without a configuration the logout could not reach the provider anyway.
     if (token == null || configuration == null) return;
     try {
@@ -1092,7 +1147,7 @@ class OpenIdConnectClient {
       );
     } on Object catch (e, stackTrace) {
       logOpenIdConnectWarning(
-        'Could not revoke a token refreshed by another client',
+        'Could not revoke a refresh token of a logged out session',
         e,
         stackTrace,
       );
@@ -1101,9 +1156,12 @@ class OpenIdConnectClient {
 
   /// Clears the identity from memory and storage.
   ///
+  /// A login this client never held is left in storage: someone else made it.
+  ///
   /// [onlyOwnTokens] is for tokens that were rejected or are unusable, which
   /// says nothing about tokens another client stored: those are left alone, and
-  /// so are other clients. Otherwise other clients holding this login drop it.
+  /// so are other clients. Otherwise this login is logged out: other clients
+  /// holding it drop it.
   Future<bool> _clearCurrentIdentity({bool onlyOwnTokens = false}) async {
     final cleared = _identity;
     final sessionId = _sessionId;
@@ -1120,11 +1178,18 @@ class OpenIdConnectClient {
         if (cleared == null) return;
         final stored = await OpenIdIdentity.load(tenantId: tenantId);
         if (stored != null && !_sameSessionTokens(cleared, stored)) return;
+      } else {
+        final storedId = await _storedLoginId();
+        final anothers =
+            storedId != null && !_ownSessionIds.contains(storedId);
+        // The login is logged out even if this client had already dropped it.
+        for (final id in {sessionId, if (!anothers) storedId}) {
+          await _markEnded(id);
+          _dropFromOtherClients(id);
+        }
+        if (anothers) return;
       }
       await OpenIdIdentity.clear(tenantId: tenantId);
-      if (!onlyOwnTokens && cleared != null) {
-        _dropFromOtherClients(sessionId);
-      }
     });
     return _sessionGeneration == generation && _identity == null;
   }
@@ -1151,11 +1216,24 @@ class OpenIdConnectClient {
 
   String get _storageNamespace => tenantId ?? '';
 
+  /// The session id of the stored login, or null when there is no complete
+  /// login stored or it cannot be told, in which case clearing goes ahead.
+  Future<String?> _storedLoginId() async {
+    try {
+      if (await OpenIdIdentity.load(tenantId: tenantId) == null) return null;
+      return await OpenIdIdentity._loadSessionId(tenantId);
+    } on Exception catch (e, stackTrace) {
+      logOpenIdConnectWarning('Could not read the session id', e, stackTrace);
+      return null;
+    }
+  }
+
   /// Discards the identity after a failed login, unless the client was disposed
   /// while the login was running: the stored identity may then belong to a newer
-  /// client.
+  /// client. A client that holds no identity has nothing to discard, and what is
+  /// stored may be a newer login of the session it dropped.
   Future<void> _clearIdentityAfterFailedLogin() async {
-    if (_disposed) return;
+    if (_disposed || _identity == null) return;
     await _clearIdentityIgnoringErrors();
   }
 
@@ -1199,6 +1277,13 @@ class OpenIdConnectClient {
     _identity = identity;
     return _enqueueIdentityWrite(() async {
       if (_sessionGeneration != generation) return false;
+      if (beginSession) {
+        // Should saving fail part way, the mixed tokens must not pass for the
+        // previous login.
+        await OpenIdIdentity._removeSessionId(tenantId);
+      } else if (await OpenIdIdentity._isEnded(sessionId, tenantId)) {
+        return false;
+      }
       if (onlyIf != null && !await onlyIf()) return false;
       await identity.save(tenantId: tenantId);
       await OpenIdIdentity._saveSessionId(sessionId, tenantId);
@@ -1235,10 +1320,17 @@ class OpenIdConnectClient {
     final refreshToken = snapshot.refreshToken;
     if (refreshToken == null || refreshToken.isEmpty) return;
     final deadline = DateTime.now().add(const Duration(seconds: 15));
+    if (_refreshing && _inFlightRefreshToken == refreshToken) {
+      _awaitedRefreshTokens.add(refreshToken);
+    }
     while (_refreshing &&
         _inFlightRefreshToken == refreshToken &&
         DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    // Gave up: the refresh has to revoke what it receives.
+    if (_refreshing && _inFlightRefreshToken == refreshToken) {
+      _awaitedRefreshTokens.remove(refreshToken);
     }
   }
 
@@ -1258,7 +1350,10 @@ class OpenIdConnectClient {
     return () async {
       try {
         if (previous != null) await previous;
-        return await write();
+        return await withStorageLock(
+          'openidconnect-storage-$namespace',
+          write,
+        );
       } finally {
         if (identical(_storageQueues[namespace], gate.future)) {
           _storageQueues.remove(namespace);
