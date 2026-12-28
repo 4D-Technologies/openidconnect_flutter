@@ -1225,6 +1225,32 @@ void main() {
         });
       }
 
+      test('a failed login by a client that dropped a shared login keeps it',
+          () async {
+        final (client: first, events: _) = await createClient();
+        final (client: second, events: _) = await createClient();
+        tokenHandler = (request) =>
+            _writeRecoveredTokens(request, refreshToken: 'newer');
+        expect(await second.refresh(), isTrue);
+
+        tokenHandler = (request) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.write(jsonEncode({'error': 'invalid_grant'}));
+        };
+        expect(await first.refresh(), isFalse);
+        expect(first.identity, isNull);
+        await expectLater(
+          first.loginWithPassword(userName: 'a', password: 'b'),
+          throwsA(isA<AuthenticationException>()),
+        );
+
+        expect(second.identity, isNotNull);
+        expect((await OpenIdIdentity.load())!.refreshToken, 'newer');
+        tokenHandler = (request) =>
+            _writeRecoveredTokens(request, refreshToken: 'newest');
+        expect(await second.refresh(), isTrue);
+      });
+
       test('clearIdentity by a client that had dropped the login still ends it',
           () async {
         final (client: first, events: _) = await createClient();

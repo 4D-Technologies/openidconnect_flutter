@@ -970,6 +970,7 @@ class OpenIdConnectClient {
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn, message: e.toString()));
       return false;
     } finally {
+      _awaitedRefreshTokens.remove(_inFlightRefreshToken);
       _inFlightRefreshToken = null;
       _refreshing = false;
     }
@@ -1229,9 +1230,10 @@ class OpenIdConnectClient {
 
   /// Discards the identity after a failed login, unless the client was disposed
   /// while the login was running: the stored identity may then belong to a newer
-  /// client.
+  /// client. A client that holds no identity has nothing to discard, and what is
+  /// stored may be a newer login of the session it dropped.
   Future<void> _clearIdentityAfterFailedLogin() async {
-    if (_disposed) return;
+    if (_disposed || _identity == null) return;
     await _clearIdentityIgnoringErrors();
   }
 
