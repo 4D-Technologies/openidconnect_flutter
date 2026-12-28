@@ -48,8 +48,28 @@ class OpenIdIdentity extends AuthorizationResponse {
     state: response.state,
   );
 
+  /// Held while the stored identity is read or written, so that other tabs and
+  /// isolates never see half of it. Not reentrant: code that holds it uses
+  /// [_load], [_save] and [_clear].
+  static Future<T> _locked<T>(String? tenantId, Future<T> Function() action) =>
+      withStorageLock('openidconnect-storage-${tenantId ?? ''}', action);
+
+  /// Held for the whole of every login, logout, refresh and clear, so that
+  /// they run one at a time, in the order asked for, across clients, tabs and
+  /// isolates. Not reentrant.
+  static Future<T> _exclusive<T>(
+    String? tenantId,
+    Future<T> Function() operation,
+  ) => withStorageLock('openidconnect-operation-${tenantId ?? ''}', operation);
+
   /// Loads a previously persisted identity from secure storage.
-  static Future<OpenIdIdentity?> load({String? tenantId}) async {
+  static Future<OpenIdIdentity?> load({String? tenantId}) =>
+      _locked(tenantId, () => _load(tenantId: tenantId));
+
+  static Future<OpenIdIdentity?> _load({
+    String? tenantId,
+    bool clearIfUnreadable = true,
+  }) async {
     try {
       late String? accessToken;
       late String? refreshToken;
@@ -96,11 +116,12 @@ class OpenIdIdentity extends AuthorizationResponse {
         rethrow;
       }
       logOpenIdConnectWarning(
-        'Persisted identity could not be loaded; clearing stored credentials',
+        'Persisted identity could not be loaded',
         e,
         stackTrace,
       );
-      await clear(tenantId: tenantId)
+      if (!clearIfUnreadable) return null;
+      await _clear(tenantId: tenantId)
           .onError<Object>((Object error, StackTrace clearStackTrace) {
             logOpenIdConnectWarning(
               'Failed to clear invalid persisted identity',
@@ -114,7 +135,10 @@ class OpenIdIdentity extends AuthorizationResponse {
   }
 
   /// Persists this identity to secure storage.
-  Future<void> save({String? tenantId}) async {
+  Future<void> save({String? tenantId}) =>
+      _locked(tenantId, () => _save(tenantId: tenantId));
+
+  Future<void> _save({String? tenantId}) async {
     await Future.wait([
       _OpenIdConnectSecureStorage.setString(
         _storageKey(_AUTHENTICATION_TOKEN_KEY, tenantId),
@@ -198,8 +222,14 @@ class OpenIdIdentity extends AuthorizationResponse {
         sessionId,
       );
 
-  /// Removes any persisted identity from secure storage.
-  static Future<void> clear({String? tenantId}) async {
+  /// Removes any persisted identity from secure storage, after any login,
+  /// logout or refresh already asked for has finished.
+  static Future<void> clear({String? tenantId}) => _exclusive(
+    tenantId,
+    () => _locked(tenantId, () => _clear(tenantId: tenantId)),
+  );
+
+  static Future<void> _clear({String? tenantId}) async {
     await Future.wait([
       _OpenIdConnectSecureStorage.remove(
         _storageKey(_AUTHENTICATION_TOKEN_KEY, tenantId),

@@ -35,11 +35,9 @@ class OpenIdConnectClient {
   Timer? _autoRenewTimer;
   OpenIdIdentity? _identity;
   int _sessionGeneration = 0;
-  bool _refreshing = false;
   bool _disposed = false;
   int _refreshRetryAttempt = 0;
   Exception? _transientStartupFailure;
-  String? _inFlightRefreshToken;
   OpenIdIdentity? _rotatedTokensForRevocation;
   String? _rotatedFromRefreshToken;
 
@@ -57,13 +55,9 @@ class OpenIdConnectClient {
   /// made by someone else and is not this client's to clear.
   final _ownSessionIds = <String>{};
 
-  /// Refresh tokens being redeemed while a logout or revocation of this client
-  /// waits for the result, which it then revokes itself.
-  final _awaitedRefreshTokens = <String>{};
-
-  /// Storage access is queued per tenant and shared by every client, so that one
-  /// client cannot change an identity while another is comparing or writing it.
-  static final _storageQueues = <String, Future<void>>{};
+  /// Refresh tokens the provider has replaced. A failed save can leave one in
+  /// storage.
+  final _usedRefreshTokens = <String>{};
 
   /// Clients that have not been disposed.
   static final _liveClients = <WeakReference<OpenIdConnectClient>>[];
@@ -107,6 +101,10 @@ class OpenIdConnectClient {
   /// expired: the identity is kept and [AuthEventTypes.NotLoggedIn] is raised.
   /// The same happens when refreshing a token that is about to expire takes
   /// longer than 15 seconds.
+  ///
+  /// A refresh or a pending web redirect login made here waits its turn behind
+  /// any login, logout or refresh already running, including in other tabs, so
+  /// this method can take as long as those do.
   ///
   /// Startup and refresh do not wait out the retries for the discovery document
   /// (the web still makes up to three quick attempts at startup), so an offline
@@ -160,17 +158,23 @@ class OpenIdConnectClient {
 
   Future<void> _processStartup() async {
     if (redirectUrl != null && await _discoverAtStartup()) {
-      final response = await OpenIdConnect.processStartup(
-        clientId: clientId,
-        clientSecret: clientSecret,
-        configuration: configuration!,
-        redirectUrl: redirectUrl!,
-        scopes: scopes,
-        autoRefresh: autoRefresh,
-      );
-
-      if (response != null) {
-        await _completeLogin(response, beginSession: true);
+      // Only a pending redirect login waits for the lock.
+      final url = await OpenIdConnect._pendingStartupUrl();
+      if (url != null) {
+        await _exclusive(() async {
+          final response = await OpenIdConnect._completeStartup(
+            url,
+            clientId: clientId,
+            clientSecret: clientSecret,
+            configuration: configuration!,
+            redirectUrl: redirectUrl!,
+            scopes: scopes,
+            autoRefresh: autoRefresh,
+          );
+          if (response != null) {
+            await _completeLogin(response, beginSession: true);
+          }
+        });
       }
     }
 
@@ -188,9 +192,8 @@ class OpenIdConnectClient {
       } else {
         if (isTokenAboutToExpire) {
           try {
-            final isRefreshed = await _refresh(
-              raiseEvents: false,
-              startup: true,
+            final isRefreshed = await _exclusive(
+              () => _refresh(raiseEvents: false, startup: true),
             ).timeout(Duration(seconds: 15));
 
             if (isRefreshed) {
@@ -257,8 +260,30 @@ class OpenIdConnectClient {
     }
   }
 
+  /// Turned off by tests to overlap operations the way separate processes,
+  /// which share storage but no lock, can.
+  @visibleForTesting
+  static bool lockOperations = true;
+
+  Future<T> _exclusive<T>(Future<T> Function() operation) => lockOperations
+      ? OpenIdIdentity._exclusive(tenantId, operation)
+      : operation();
+
+  /// A login still waiting its turn is given up if the client is disposed.
+  Future<OpenIdIdentity> _exclusiveLogin(
+    Future<OpenIdIdentity> Function() login,
+  ) {
+    final wasDisposed = _disposed;
+    return _exclusive(() {
+      if (_disposed && !wasDisposed) {
+        throw StateError('The client was disposed before the login started.');
+      }
+      return login();
+    });
+  }
+
   Future<void> _loadStoredIdentity() => _enqueueIdentityWrite(() async {
-    final identity = await OpenIdIdentity.load(tenantId: tenantId);
+    final identity = await OpenIdIdentity._load(tenantId: tenantId);
     if (identity == null) {
       _identity = null;
       return;
@@ -275,7 +300,11 @@ class OpenIdConnectClient {
       try {
         await OpenIdIdentity._saveSessionId(sessionId, tenantId);
       } on Exception catch (e, stackTrace) {
-        logOpenIdConnectWarning('Could not store the session id', e, stackTrace);
+        logOpenIdConnectWarning(
+          'Could not store the session id',
+          e,
+          stackTrace,
+        );
       }
     }
     _sessionId = sessionId;
@@ -339,6 +368,20 @@ class OpenIdConnectClient {
     required String password,
     Iterable<String>? prompts,
     Map<String, String>? additionalParameters,
+  }) => _exclusiveLogin(
+    () => _loginWithPassword(
+      userName: userName,
+      password: password,
+      prompts: prompts,
+      additionalParameters: additionalParameters,
+    ),
+  );
+
+  Future<OpenIdIdentity> _loginWithPassword({
+    required String userName,
+    required String password,
+    Iterable<String>? prompts,
+    Map<String, String>? additionalParameters,
   }) async {
     _cancelAutoRenewTimer();
 
@@ -377,7 +420,10 @@ class OpenIdConnectClient {
   }
 
   /// Logs in with the device authorization flow.
-  Future<OpenIdIdentity> loginWithDeviceCode() async {
+  Future<OpenIdIdentity> loginWithDeviceCode() =>
+      _exclusiveLogin(_loginWithDeviceCode);
+
+  Future<OpenIdIdentity> _loginWithDeviceCode() async {
     _cancelAutoRenewTimer();
 
     //Make sure we have the discovery information
@@ -418,6 +464,28 @@ class OpenIdConnectClient {
     bool useWebPopup = true,
     int popupWidth = 640,
     int popupHeight = 600,
+  }) => _exclusiveLogin(
+    () => _loginInteractive(
+      context: context,
+      title: title,
+      userNameHint: userNameHint,
+      additionalParameters: additionalParameters,
+      prompts: prompts,
+      useWebPopup: useWebPopup,
+      popupWidth: popupWidth,
+      popupHeight: popupHeight,
+    ),
+  );
+
+  Future<OpenIdIdentity> _loginInteractive({
+    required BuildContext context,
+    required String title,
+    String? userNameHint,
+    Map<String, String>? additionalParameters,
+    Iterable<String>? prompts,
+    required bool useWebPopup,
+    required int popupWidth,
+    required int popupHeight,
   }) async {
     if (redirectUrl == null) {
       throw StateError(
@@ -455,7 +523,11 @@ class OpenIdConnectClient {
         request: request,
       );
 
-      if (response == null) throw StateError(ERROR_USER_CLOSED);
+      if (response == null) {
+        // Nothing changed, so a user already signed in keeps being refreshed.
+        if (autoRefresh && _identity != null) unawaited(_setupAutoRenew());
+        throw StateError(ERROR_USER_CLOSED);
+      }
 
       //Load the idToken here
       await _completeLogin(response, beginSession: true);
@@ -485,13 +557,18 @@ class OpenIdConnectClient {
   /// returned as [LogoutStatus.remoteFailure] instead of blocking local
   /// cleanup. RFC 7009 `unsupported_token_type` is treated as a successful
   /// skip for that token.
-  Future<LogoutResult> logout({OpenIdIdentity? identity}) async {
-    final sessionId = _sessionId;
-    // Ownership is checked now as well as after the wait: a refresh that is
-    // already running can be rejected and drop the identity before then.
-    final atCall = identity ?? _identity;
-    final ownedAtCall = atCall != null && _shouldClearIdentity(atCall);
-    final snapshot = await _identitySnapshot(identity);
+  Future<LogoutResult> logout({OpenIdIdentity? identity}) {
+    final ownedSessionId = _sessionIdOf(identity);
+    return _exclusive(() => _logout(identity, ownedSessionId));
+  }
+
+  Future<LogoutResult> _logout(
+    OpenIdIdentity? identity,
+    String? ownedSessionId,
+  ) async {
+    final sessionId = ownedSessionId ?? _sessionId;
+    final ownedAtCall = ownedSessionId != null;
+    final snapshot = _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
         status: LogoutStatus.skipped,
@@ -502,7 +579,8 @@ class OpenIdConnectClient {
     }
 
     final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
-    if (shouldClearLocal) {
+    // Not the timer of a login made since this one was asked to be logged out.
+    if (shouldClearLocal && sessionId == _sessionId) {
       _cancelAutoRenewTimer();
     }
 
@@ -512,7 +590,7 @@ class OpenIdConnectClient {
       shouldClearLocal: shouldClearLocal,
       remoteLogout: () async {
         await _verifyDiscoveryDocument();
-        await revokeTokens(identity: snapshot);
+        await _revokeTokens(identity: snapshot);
         return null;
       },
     );
@@ -541,13 +619,43 @@ class OpenIdConnectClient {
     int popupHeight = 600,
     String? postLogoutRedirectUri,
     bool useBasicAuth = true,
+  }) {
+    final ownedSessionId = _sessionIdOf(identity);
+    return _exclusive(
+      () => _logoutInteractive(
+        context: context,
+        title: title,
+        identity: identity,
+        ownedSessionId: ownedSessionId,
+        userNameHint: userNameHint,
+        additionalParameters: additionalParameters,
+        prompts: prompts,
+        useWebPopup: useWebPopup,
+        popupWidth: popupWidth,
+        popupHeight: popupHeight,
+        postLogoutRedirectUri: postLogoutRedirectUri,
+        useBasicAuth: useBasicAuth,
+      ),
+    );
+  }
+
+  Future<LogoutResult> _logoutInteractive({
+    required BuildContext context,
+    required String title,
+    required OpenIdIdentity? identity,
+    required String? ownedSessionId,
+    String? userNameHint,
+    Map<String, String>? additionalParameters,
+    Iterable<String>? prompts,
+    required bool useWebPopup,
+    required int popupWidth,
+    required int popupHeight,
+    String? postLogoutRedirectUri,
+    required bool useBasicAuth,
   }) async {
-    final sessionId = _sessionId;
-    // Ownership is checked now as well as after the wait: a refresh that is
-    // already running can be rejected and drop the identity before then.
-    final atCall = identity ?? _identity;
-    final ownedAtCall = atCall != null && _shouldClearIdentity(atCall);
-    final snapshot = await _identitySnapshot(identity);
+    final sessionId = ownedSessionId ?? _sessionId;
+    final ownedAtCall = ownedSessionId != null;
+    final snapshot = _identitySnapshot(identity);
     if (snapshot == null) {
       const result = LogoutResult(
         status: LogoutStatus.skipped,
@@ -558,7 +666,8 @@ class OpenIdConnectClient {
     }
 
     final shouldClearLocal = ownedAtCall || _shouldClearIdentity(snapshot);
-    if (shouldClearLocal) {
+    // Not the timer of a login made since this one was asked to be logged out.
+    if (shouldClearLocal && sessionId == _sessionId) {
       _cancelAutoRenewTimer();
     }
 
@@ -574,7 +683,7 @@ class OpenIdConnectClient {
           openIdConnectLogger.i(
             'Provider does not advertise an end-session endpoint; revoking tokens locally.',
           );
-          await revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
+          await _revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
           return null;
         }
 
@@ -604,11 +713,14 @@ class OpenIdConnectClient {
             title: title,
             request: request,
           );
-          await revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
+          await _revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
+          // The popup was closed or blocked, so the provider may still have a
+          // session.
+          if (response == null) throw StateError(ERROR_USER_CLOSED);
           return response;
         }
 
-        await revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
+        await _revokeTokens(identity: snapshot, useBasicAuth: useBasicAuth);
         if (!context.mounted) {
           throw StateError(
             'Interactive logout aborted after token revocation because the calling context is no longer mounted.',
@@ -701,8 +813,15 @@ class OpenIdConnectClient {
   Future<void> revokeTokens({
     OpenIdIdentity? identity,
     bool useBasicAuth = true,
+  }) => _exclusive(
+    () => _revokeTokens(identity: identity, useBasicAuth: useBasicAuth),
+  );
+
+  Future<void> _revokeTokens({
+    OpenIdIdentity? identity,
+    bool useBasicAuth = true,
   }) async {
-    final snapshot = await _identitySnapshot(identity);
+    final snapshot = _identitySnapshot(identity);
     if (snapshot == null) return;
     if (_shouldClearIdentity(snapshot)) {
       _cancelAutoRenewTimer();
@@ -795,7 +914,27 @@ class OpenIdConnectClient {
   /// enabled, such transient failures are retried automatically up to
   /// [maxRefreshRetries] times with exponential backoff (2s, 4s, 8s, ... 128s).
   Future<bool> refresh({bool raiseEvents = true}) =>
-      _refresh(raiseEvents: raiseEvents);
+      _exclusive(() => _refresh(raiseEvents: raiseEvents));
+
+  /// Takes up newer tokens another client stored for this login, since the
+  /// refresh token held here may already be used up.
+  Future<void> _adoptStoredTokens() => _enqueueIdentityWrite(() async {
+    if (_identity == null) return;
+    final stored = await OpenIdIdentity._load(
+      tenantId: tenantId,
+      clearIfUnreadable: false,
+    );
+    if (stored == null || _usedRefreshTokens.contains(stored.refreshToken)) {
+      return;
+    }
+    // With the same refresh token, only a later access token is newer.
+    if (stored.refreshToken == _identity!.refreshToken &&
+        !stored.expiresAt.isAfter(_identity!.expiresAt)) {
+      return;
+    }
+    if (await OpenIdIdentity._loadSessionId(tenantId) != _sessionId) return;
+    _identity = stored;
+  });
 
   Future<bool> _refresh({
     bool raiseEvents = true,
@@ -809,25 +948,20 @@ class OpenIdConnectClient {
       return true;
     }
 
-    while (_refreshing) {
-      await Future<void>.delayed(Duration(milliseconds: 200));
-    }
     if (_disposed) return false;
 
     final generation = _sessionGeneration;
     final sessionId = _sessionId;
     var refreshTokenSent = false;
     try {
-      _refreshing = true;
       _cancelAutoRenewTimer();
       if (!retry && !startup) _refreshRetryAttempt = 0;
+      await _adoptStoredTokens();
       final refreshToken = _identity?.refreshToken;
       final idToken = _identity?.idToken;
       if (refreshToken == null || refreshToken.isEmpty || idToken == null) {
         return false;
       }
-      _inFlightRefreshToken = refreshToken;
-
       try {
         await _verifyDiscoveryDocument(maxAttempts: 1);
       } on ArgumentError catch (e) {
@@ -853,6 +987,10 @@ class OpenIdConnectClient {
 
       final rotated = OpenIdIdentity.fromAuthorizationResponse(response);
       _rotatedFromRefreshToken = refreshToken;
+      if (rotated.refreshToken != null &&
+          rotated.refreshToken != refreshToken) {
+        _usedRefreshTokens.add(refreshToken);
+      }
       _rotatedTokensForRevocation = rotated;
       if (_sessionGeneration != generation) {
         await _revokeIfLoggedOut(rotated, refreshToken, sessionId);
@@ -867,7 +1005,7 @@ class OpenIdConnectClient {
       final saved = await _completeLogin(
         response,
         onlyIf: () async {
-          final stored = await OpenIdIdentity.load(tenantId: tenantId);
+          final stored = await OpenIdIdentity._load(tenantId: tenantId);
           if (_disposed) {
             return stored?.refreshToken == refreshToken &&
                 stored?.accessToken == previousAccessToken;
@@ -969,10 +1107,6 @@ class OpenIdConnectClient {
       await _clearIdentityIgnoringErrors(onlyOwnTokens: true);
       _raiseEvent(AuthEvent(AuthEventTypes.NotLoggedIn, message: e.toString()));
       return false;
-    } finally {
-      _awaitedRefreshTokens.remove(_inFlightRefreshToken);
-      _inFlightRefreshToken = null;
-      _refreshing = false;
     }
   }
 
@@ -1026,7 +1160,10 @@ class OpenIdConnectClient {
     final delay = refreshRetryBaseDelay * (1 << _refreshRetryAttempt);
     _refreshRetryAttempt++;
     _cancelAutoRenewTimer();
-    _autoRenewTimer = Timer(delay, () => _refresh(retry: true));
+    _autoRenewTimer = Timer(
+      delay,
+      () => _exclusive(() => _refresh(retry: true)),
+    );
   }
 
   /// Clears the persisted identity from storage and memory. A newer login that
@@ -1034,9 +1171,7 @@ class OpenIdConnectClient {
   ///
   /// Increments the session generation so an in-flight [logout] for the
   /// previous identity will not clear a later login.
-  Future<void> clearIdentity() async {
-    await _clearCurrentIdentity();
-  }
+  Future<void> clearIdentity() => _exclusive(_clearCurrentIdentity);
 
   /// Removes a logged out login from this client, from shared storage and from
   /// other clients. It goes by the login, not by what this client holds now, so
@@ -1063,7 +1198,7 @@ class OpenIdConnectClient {
 
         OpenIdIdentity? stored;
         try {
-          stored = await OpenIdIdentity.load(tenantId: tenantId);
+          stored = await OpenIdIdentity._load(tenantId: tenantId);
           if (stored != null) {
             final storedId = await OpenIdIdentity._loadSessionId(tenantId);
             final ownLogin = storedId == null
@@ -1085,7 +1220,7 @@ class OpenIdConnectClient {
             refreshedElsewhere = stored.refreshToken;
           }
         }
-        await OpenIdIdentity.clear(tenantId: tenantId);
+        await OpenIdIdentity._clear(tenantId: tenantId);
       });
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning(
@@ -1116,8 +1251,6 @@ class OpenIdConnectClient {
   ) async {
     final token = refreshed.refreshToken;
     if (sessionId == null || token == null || token == usedToken) return;
-    // A logout waiting for this refresh revokes the token and reports failures.
-    if (_awaitedRefreshTokens.contains(usedToken)) return;
     try {
       final ended = await _enqueueIdentityWrite(
         () => OpenIdIdentity._isEnded(sessionId, tenantId),
@@ -1176,12 +1309,11 @@ class OpenIdConnectClient {
       if (_sessionGeneration != generation || _identity != null) return;
       if (onlyOwnTokens) {
         if (cleared == null) return;
-        final stored = await OpenIdIdentity.load(tenantId: tenantId);
+        final stored = await OpenIdIdentity._load(tenantId: tenantId);
         if (stored != null && !_sameSessionTokens(cleared, stored)) return;
       } else {
         final storedId = await _storedLoginId();
-        final anothers =
-            storedId != null && !_ownSessionIds.contains(storedId);
+        final anothers = storedId != null && !_ownSessionIds.contains(storedId);
         // The login is logged out even if this client had already dropped it.
         for (final id in {sessionId, if (!anothers) storedId}) {
           await _markEnded(id);
@@ -1189,7 +1321,7 @@ class OpenIdConnectClient {
         }
         if (anothers) return;
       }
-      await OpenIdIdentity.clear(tenantId: tenantId);
+      await OpenIdIdentity._clear(tenantId: tenantId);
     });
     return _sessionGeneration == generation && _identity == null;
   }
@@ -1220,7 +1352,7 @@ class OpenIdConnectClient {
   /// login stored or it cannot be told, in which case clearing goes ahead.
   Future<String?> _storedLoginId() async {
     try {
-      if (await OpenIdIdentity.load(tenantId: tenantId) == null) return null;
+      if (await OpenIdIdentity._load(tenantId: tenantId) == null) return null;
       return await OpenIdIdentity._loadSessionId(tenantId);
     } on Exception catch (e, stackTrace) {
       logOpenIdConnectWarning('Could not read the session id', e, stackTrace);
@@ -1285,53 +1417,23 @@ class OpenIdConnectClient {
         return false;
       }
       if (onlyIf != null && !await onlyIf()) return false;
-      await identity.save(tenantId: tenantId);
+      await identity._save(tenantId: tenantId);
       await OpenIdIdentity._saveSessionId(sessionId, tenantId);
       return true;
     });
   }
 
+  /// The session [identity] belongs to if this client holds it when asked to
+  /// log it out. A refresh queued ahead of the logout changes the tokens.
+  String? _sessionIdOf(OpenIdIdentity? identity) =>
+      identity != null && _shouldClearIdentity(identity) ? _sessionId : null;
+
   /// Tokens to revoke for [identity], or for the current session when omitted.
-  ///
-  /// An explicit snapshot is not replaced by `_identity` just because
-  /// generation is unchanged: that snapshot may already belong to an older
-  /// session. Adopt the current identity only for an implicit snapshot or when
-  /// the explicit snapshot still owns this session. Prefer a matching
-  /// rotation result so logout revokes the replacement refresh token.
-  Future<OpenIdIdentity?> _identitySnapshot(OpenIdIdentity? identity) async {
+  /// A refresh may have replaced the ones in an explicit snapshot.
+  OpenIdIdentity? _identitySnapshot(OpenIdIdentity? identity) {
     final captured = identity ?? _identity;
     if (captured == null) return null;
-    final generation = _sessionGeneration;
-    await _waitForMatchingRefresh(captured);
-    final rotated = _rotatedTokensFor(captured);
-    if (rotated != null) return rotated;
-    if (_sessionGeneration != generation) {
-      return captured;
-    }
-    final current = _identity;
-    if (current != null &&
-        (identity == null || _sameSessionTokens(current, captured))) {
-      return current;
-    }
-    return captured;
-  }
-
-  Future<void> _waitForMatchingRefresh(OpenIdIdentity snapshot) async {
-    final refreshToken = snapshot.refreshToken;
-    if (refreshToken == null || refreshToken.isEmpty) return;
-    final deadline = DateTime.now().add(const Duration(seconds: 15));
-    if (_refreshing && _inFlightRefreshToken == refreshToken) {
-      _awaitedRefreshTokens.add(refreshToken);
-    }
-    while (_refreshing &&
-        _inFlightRefreshToken == refreshToken &&
-        DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-    }
-    // Gave up: the refresh has to revoke what it receives.
-    if (_refreshing && _inFlightRefreshToken == refreshToken) {
-      _awaitedRefreshTokens.remove(refreshToken);
-    }
+    return _rotatedTokensFor(captured) ?? captured;
   }
 
   OpenIdIdentity? _rotatedTokensFor(OpenIdIdentity snapshot) {
@@ -1342,26 +1444,8 @@ class OpenIdConnectClient {
     return rotated;
   }
 
-  Future<T> _enqueueIdentityWrite<T>(Future<T> Function() write) {
-    final namespace = _storageNamespace;
-    final previous = _storageQueues[namespace];
-    final gate = Completer<void>();
-    _storageQueues[namespace] = gate.future;
-    return () async {
-      try {
-        if (previous != null) await previous;
-        return await withStorageLock(
-          'openidconnect-storage-$namespace',
-          write,
-        );
-      } finally {
-        if (identical(_storageQueues[namespace], gate.future)) {
-          _storageQueues.remove(namespace);
-        }
-        gate.complete();
-      }
-    }();
-  }
+  Future<T> _enqueueIdentityWrite<T>(Future<T> Function() write) =>
+      withStorageLock('openidconnect-storage-$_storageNamespace', write);
 
   bool _shouldClearIdentity(OpenIdIdentity snapshot) {
     final current = _identity;
@@ -1396,9 +1480,8 @@ class OpenIdConnectClient {
     _cancelAutoRenewTimer();
 
     if (isTokenAboutToExpire) {
-      return await _refresh(
-        raiseEvents: false,
-        startup: startup,
+      return await _exclusive(
+        () => _refresh(raiseEvents: false, startup: startup),
       ); //This will set the timer itself.
     } else {
       var refreshTime = _identity!.expiresAt.difference(DateTime.now().toUtc());
@@ -1415,13 +1498,12 @@ class OpenIdConnectClient {
   Future<void> _verifyDiscoveryDocument({int? maxAttempts}) async {
     if (configuration != null) return;
 
-    configuration = await (maxAttempts == null
-        ? OpenIdConnect.getConfiguration(discoveryDocumentUrl)
-        : OpenIdConnect._getConfiguration(
-            discoveryDocumentUrl,
-            maxAttempts: maxAttempts,
-            timeout: _discoveryTimeout,
-          ));
+    // Always with a time limit: this runs while the operation lock is held.
+    configuration = await OpenIdConnect._getConfiguration(
+      discoveryDocumentUrl,
+      maxAttempts: maxAttempts ?? 8,
+      timeout: _discoveryTimeout,
+    );
   }
 
   ///Gets the proper scopes and adds offline access if the user has it specified in the configuration for the client.

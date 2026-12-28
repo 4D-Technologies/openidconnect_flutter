@@ -1,5 +1,7 @@
 import 'dart:js_interop';
 
+import 'storage_queue.dart';
+
 @JS('navigator.locks')
 external _LockManager? get _locks;
 
@@ -10,8 +12,11 @@ extension type _LockManager._(JSObject _) implements JSObject {
 /// Runs [action] while no other tab of this origin holds the lock [name].
 ///
 /// Browsers only offer the Web Locks API in secure contexts; without it
-/// [action] runs unlocked.
-Future<T> withStorageLock<T>(String name, Future<T> Function() action) async {
+/// [action] is only ordered among the callers in this tab.
+Future<T> withStorageLock<T>(String name, Future<T> Function() action) =>
+    inCallOrder(name, () => _withWebLock(name, action));
+
+Future<T> _withWebLock<T>(String name, Future<T> Function() action) async {
   final locks = _locks;
   if (locks == null) return action();
 

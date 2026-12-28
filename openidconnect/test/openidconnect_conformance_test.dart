@@ -917,11 +917,15 @@ void main() {
       final logoutFuture = client.logout();
       await revokeStarted.future;
 
-      await client.loginWithPassword(userName: 'alice', password: 'secret');
-      expect(client.identity?.refreshToken, 'new-refresh-token');
+      // Asked for while the logout runs, so it follows it.
+      final login = client.loginWithPassword(
+        userName: 'alice',
+        password: 'secret',
+      );
 
       allowRevokeToFinish.complete();
       final result = await logoutFuture;
+      await login;
 
       expect(result.status, LogoutStatus.success);
       expect(client.identity?.refreshToken, 'new-refresh-token');
@@ -1121,11 +1125,13 @@ void main() {
         final snapshot = client.identity;
         final refreshFuture = client.refresh();
         await refreshStarted.future;
-        await client.clearIdentity();
+        // Queued behind the refresh, and ahead of the logout.
+        final cleared = client.clearIdentity();
         final logoutFuture = client.logout(identity: snapshot);
         allowRefreshToFinish.complete();
 
-        expect(await refreshFuture, isFalse);
+        expect(await refreshFuture, isTrue);
+        await cleared;
         final result = await logoutFuture;
 
         expect(result.status, LogoutStatus.success);
@@ -1271,11 +1277,13 @@ void main() {
         final snapshot = client.identity;
         final refreshFuture = client.refresh();
         await refreshStarted.future;
-        await client.clearIdentity();
+        // Queued behind the refresh, and ahead of the logout.
+        final cleared = client.clearIdentity();
         final firstLogout = client.logout(identity: snapshot);
         allowRefreshToFinish.complete();
 
-        expect(await refreshFuture, isFalse);
+        expect(await refreshFuture, isTrue);
+        await cleared;
         final firstResult = await firstLogout;
         expect(firstResult.status, LogoutStatus.remoteFailure);
         expect(revokedTokens, ['rotated-refresh-token']);

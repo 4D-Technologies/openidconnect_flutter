@@ -106,6 +106,12 @@ jobs:
           CHROME_EXECUTABLE: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: flutter test --platform chrome
 
+      - name: Run the openidconnect web lock test in Chrome
+        working-directory: openidconnect
+        env:
+          CHROME_EXECUTABLE: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: flutter test --platform chrome test/storage_lock_web_test.dart
+
   build-example:
     name: Build example (${{ matrix.buildcommand }})
     runs-on: ${{ matrix.os }}
