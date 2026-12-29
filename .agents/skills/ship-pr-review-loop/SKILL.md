@@ -29,7 +29,7 @@ Use the bundled PR monitor. Do not poll in the turn.
 
 ```bash
 python3 ~/.grok/bundled/skills/long-running-background-tasks/watch_pr.py \
-  "https://github.com/4D-Technologies/openidconnect_flutter/pull/<n>"
+  "https://github.com/Objective-Holdings-Inc/openidconnect_flutter/pull/<n>"
 ```
 
 Wake on CI failure, new Copilot threads, merge conflicts, mergeable, merged, or closed. Always compare against the **latest PR head SHA**.
@@ -51,7 +51,7 @@ Copilot request/reply via GitHub MCP returns 403. Use `gh`. Quote the reviewer s
 
 ```bash
 gh pr edit <n> --add-reviewer copilot-pull-request-reviewer
-gh api repos/4D-Technologies/openidconnect_flutter/pulls/<n>/comments/<id>/replies -f body='...'
+gh api repos/Objective-Holdings-Inc/openidconnect_flutter/pulls/<n>/comments/<id>/replies -f body='...'
 gh api graphql -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }' -f id='PRRT_...'
 ```
 

@@ -9,9 +9,9 @@ Pod::Spec.new do |s|
   s.description      = <<-DESC
 Darwin implementation for OpenIdConnect.
                        DESC
-  s.homepage         = 'https://github.com/4D-Technologies/openidconnect_flutter/tree/main/openidconnect_flutter_darwin'
+  s.homepage         = 'https://github.com/Objective-Holdings-Inc/openidconnect_flutter/tree/main/openidconnect_flutter_darwin'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { '4D Technologies' => 'support@4d-technologies.com' }
+  s.author           = 'Objective Holdings Inc.'
   s.source           = { :path => '.' }
   s.source_files     = 'openidconnect_flutter_darwin/Sources/openidconnect_flutter_darwin/**/*'
 

@@ -1,12 +1,16 @@
 # Change Log
 
+## [3.1.1] - December 29th, 2026
+
+- The project has moved to [Objective Holdings Inc.](https://github.com/Objective-Holdings-Inc/openidconnect_flutter). No code changes; links now point there.
+
 ## [3.1.0] - October 16th 2026
 
 - Align package version with `openidconnect` 3.1.x.
 
 ## [2.0.4] - October 16th 2026
 
-- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/4D-Technologies/openidconnect_flutter/issues/86)).
+- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/issues/86)).
 
 ## [2.0.3] - October 16th 2026
 

@@ -1,6 +1,6 @@
 # Secure platform interactive login
 
-Parent: [#79](https://github.com/4D-Technologies/openidconnect_flutter/issues/79).
+Parent: [#79](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/issues/79).
 
 ## Decision (updated)
 

@@ -1,8 +1,12 @@
 # Changelog
 
+## [3.2.2] - December 29th, 2026
+
+- The project has moved to [Objective Holdings Inc.](https://github.com/Objective-Holdings-Inc/openidconnect_flutter). No code changes; links now point there.
+
 ## [3.2.1] - November 14th, 2026
 
-- Release the native WebView2 session as soon as a login completes or is cancelled, so a new login started right away is no longer rejected with "An interactive authentication session is already in progress." ([#83](https://github.com/4D-Technologies/openidconnect_flutter/issues/83)).
+- Release the native WebView2 session as soon as a login completes or is cancelled, so a new login started right away is no longer rejected with "An interactive authentication session is already in progress." ([#83](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/issues/83)).
 - Guard window-class registration now that a finishing window can overlap the next one.
 - Verify the WebView2 login on a Windows host against the Duende demo (login, cancel, rapid re-login, concurrent request) and document the Windows decision record.
 
@@ -17,7 +21,7 @@
 
 ## [2.0.4] - October 16th, 2026
 
-- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/4D-Technologies/openidconnect_flutter/issues/86)).
+- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/issues/86)).
 
 ## [2.0.3] - August 24th, 2026
 
