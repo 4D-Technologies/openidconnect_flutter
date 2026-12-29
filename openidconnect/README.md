@@ -322,7 +322,7 @@ Required setup:
 2. Register that exact redirect URI with your identity provider.
 3. Install the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) on Windows 10 machines that do not already include it.
 
-Only one sign-in window can be open at a time; closing it completes the login with `user_closed`, after which a new login can start immediately. WebView2 keeps a profile under `%TEMP%\openidconnect_webview2`, so the provider's session cookie can carry over between logins; pass `prompts: ['login']` to force re-authentication. See [openidconnect_windows](https://github.com/4D-Technologies/openidconnect_flutter/tree/main/openidconnect_windows) for the decision record and the live end-to-end test.
+Only one sign-in window can be open at a time; closing it completes the login with `user_closed`, after which a new login can start immediately. WebView2 keeps a profile under `%TEMP%\openidconnect_webview2`, so the provider's session cookie can carry over between logins; pass `prompts: ['login']` to force re-authentication. See [openidconnect_windows](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/tree/main/openidconnect_windows) for the decision record and the live end-to-end test.
 
 No Android/iOS-style manifest permission prompts are required by this package on Windows.
 
@@ -357,3 +357,24 @@ If adding a custom environment other than the already-endorsed Android, Darwin, 
 If you are integrating with another native-auth package or platform surface, the implementation still needs to return the final redirected URL (including `code` and optional `state`) back to the Dart layer so token exchange and validation continue to happen centrally.
 
 Everything else is handled in native dart code so the implementation is very straight forward.
+
+## License
+
+This project is **source-available** under the
+[Objective Holdings Source-Available License 1.0](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/blob/main/LICENSE.md) (`LicenseRef-Objective-Holdings-SAL-1.0`). It is not
+open source.
+
+- **Free to use** as a dependency of your own product or service, for individuals and for organizations whose group
+  (the organization plus every company it controls, is controlled by, or shares control with), in its last completed
+  fiscal year, had gross revenue of US$30 million or less **and** raised US$30 million or less in equity or debt
+  financing.
+- **Commercial license required** if either figure is above US$30 million. You have 90 days after the end of the fiscal
+  year in which you crossed it. Contact `licensing@git.objective.holdings`.
+- **No forks, ports or competing libraries**, for anyone, except a temporary fork used only to send us a pull request.
+- **Contributions welcome** under our [Contributor License Agreement](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/blob/main/CLA.md). See [CONTRIBUTING.md](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/blob/main/CONTRIBUTING.md).
+
+This summary is not the license. [LICENSE.md](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/blob/main/LICENSE.md) is the binding text.
+
+Versions published before 2026-12-29 (up to commit
+`a36eae885084764cadfdd4ef84205cc4fe442095`) were released under the Apache License 2.0 and remain under it, for those versions
+only.

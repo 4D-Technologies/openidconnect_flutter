@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.1.1] - December 29th, 2026
+
+- The project has moved to [Objective Holdings Inc.](https://github.com/Objective-Holdings-Inc/openidconnect_flutter). Links now point there. No code changes.
+- The license changed from Apache 2.0 to the Objective Holdings Source-Available License 1.0 (`LicenseRef-Objective-Holdings-SAL-1.0`). It is not an open source license: organizations above US$30,000,000 in revenue or financing need a commercial license, and forks are not allowed. Earlier versions remain under Apache 2.0.
+
 ## 3.1.0 - October 16th 2026
 
 - Align package version with `openidconnect` 3.1.x.
@@ -7,7 +12,7 @@
 ## 2.0.5 - October 16th 2026
 
 - Publish this implementation as `openidconnect_flutter_android`. The previous pub.dev name is not owned by this publisher.
-- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/4D-Technologies/openidconnect_flutter/issues/86)).
+- Raise the minimum supported SDK to Flutter 3.47 / Dart 3.13 ([#86](https://github.com/Objective-Holdings-Inc/openidconnect_flutter/issues/86)).
 
 ## 2.0.4 - August 24th 2026
 
